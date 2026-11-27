@@ -3,11 +3,13 @@
 The pipeline is::
 
     signal -> list[ActionGroup] -> ActionGroupLog (id + emission date assigned)
-           -> OrderAssembly.build_order_groups(groups, ctx, action_ids)
+           -> Synthesis.run(records, ctx)        (rules add groups; the log stamps)
+           -> build_order_groups(records, ctx)
            -> tuple[OrderGroup, ...] -> the execution path
 
 The object a signal emits is an :class:`ActionGroup`; the stage that turns it
-into orders is **action group synthesis**, and its log is the
+into orders is **action group synthesis** (rules that mechanically extend the
+day's decisions) followed by conversion, and its log is the
 :class:`~backtester.action_group_log.ActionGroupLog`.
 
 **Who assigns what.**  A signal builds :class:`ActionGroup` objects with
@@ -16,7 +18,7 @@ The backtester's daily loop assigns both when it appends the group to the
 :class:`~backtester.action_group_log.ActionGroupLog` at emission:
 ``action_group_id`` is a ``uuid.uuid4().hex`` string and ``emission_date`` is
 :attr:`AggregationContext.date` (the loop asserts the two agree).  The log also
-mints one ``action_id`` per action, parallel to ``action_group.actions``.
+stamps one ``action_id`` onto each action.
 ``provenance`` is drawn from :data:`PROVENANCE_CONSTANTS` -- ``"signal"`` for
 alpha emissions, rule names for mechanical emissions by synthesis rules.
 
@@ -30,8 +32,10 @@ NEW that creates a trade and an UNWIND of the whole book carry neither.
 legs move in lockstep, so an operation never acts below a structure.  It is
 *not* the unit of *creation*: a NEW opens a **trade** whose :class:`TradeSpec`
 may contain multiple structures (scaling-in / grouping).  A multi-leg
-instrument (call spread, straddle, FX forward, basket) is **one structure with
-multiple legs**.
+instrument (call spread, vertical spread, calendar spread, straddle) is **one
+structure with multiple legs**; every leg must share underlying,
+``asset_class``, ``instrument`` and ``currency``, so a covered call or a collar
+is two structures.
 
 **Anchor leg.**  ``StructureSpec.legs[0]`` is the **anchor** leg.  A
 modification size is expressed on the anchor; the other legs scale
@@ -41,9 +45,10 @@ below be stated on one number.
 **Signed size.**  ``anchor_current`` is the anchor leg's signed book size.
 The action size is a positive magnitude; the new anchor magnitude is
 ``|anchor_new| = |anchor_current| + (NEW ? +size : -size)`` and the
-sign is re-applied: ``anchor_new = sign(anchor_current) * |anchor_new|``.  An
-Action is direction-agnostic; the order delta's side comes from the leg's
-:class:`Side`.
+sign is re-applied: ``anchor_new = sign(anchor_current) * |anchor_new|``.
+Direction is decided per leg: on **creation** ``LegSpec.side`` sets it; on
+**modification** it is the action type against the leg's current signed size,
+so an UNWIND buys on a short and sells on a long.
 
 **Fractional policy (interim).**  An action keeps exact fractional values.
 Conversion carries them into ``OrderLeg.quantity`` unchanged: equity uses
@@ -54,9 +59,9 @@ zero-sized modification.
 
 **Append-only log, write-once facts.**  Append-only means *no record is ever
 removed*, not that records are immutable: ``ActionGroupLog.append`` creates the
-record, and the loop writes its ``order_ids``, ``order_outcomes`` and
-``group_note`` exactly once through ``ActionGroupRecord.finalize``.  Accessors
-hand back live references.
+record, and the loop writes its ``outcome`` and ``per_action_fill_status``
+exactly once through ``ActionGroupRecord.finalize``.  Accessors hand back live
+references.
 """
 
 from __future__ import annotations
@@ -65,14 +70,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from backtester.orders import OrderOutcome
+from backtester.execution import ExecutionOutcome
+from backtester.identifiers import ClassTicker, Ticker
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from backtester.action_group_log import ActionGroupLog
     from backtester.backtest_engine import BacktestConfig
     from backtester.calendar_provider import CalendarProvider
-    from backtester.execution_log import ExecutionLog
-    from backtester.position_books import PositionBooks
+    from backtester.execution_log import ExecutionGroupLog
+    from backtester.position_book import PositionBook
 
 
 class ActionType(str, Enum):
@@ -125,11 +131,13 @@ LEG_DICT_INFRA_KEYS: frozenset[str] = frozenset(
 
 #: Every key :class:`ContractSpec` knows about, in converter emission order.
 CONTRACT_SPEC_KEYS: tuple[str, ...] = (
+    "class_ticker",
     "ticker",
+    "underlying",
     "asset_class",
+    "instrument",
     "multiplier",
     "currency",
-    "cost_leg",
 )
 
 
@@ -140,17 +148,40 @@ class ContractSpec:
     ``params`` holds the instrument-specific extras (``strike``, ``expiry``,
     ``tenor``, ...) in their original insertion order, as ``(key, value)``
     pairs so the spec stays hashable and order-preserving.
+
+    ``class_ticker`` is the reference-data key (the tradable product) and
+    ``ticker`` the instrument symbol.  Both are required and typed, so the two
+    cannot be swapped; the reference row is looked up by ``class_ticker``.
+
+    ``underlying``, ``asset_class``, ``instrument``, ``multiplier`` and
+    ``currency`` are **advisory hints** recording caller intent.  Reference
+    data is authoritative for all five: the converter stamps ``Contract``
+    identity from the instrument reference row and ignores these hints
+    (design_notes §3.1).  All five default to ``None`` (no hint provided); a
+    concrete value is resolved by the converter from reference data.
     """
 
-    ticker: str
+    class_ticker: ClassTicker
+    ticker: Ticker
+    underlying: str | None = None
     asset_class: str | None = None
+    instrument: str | None = None
     multiplier: float | None = None
     currency: str | None = None
-    cost_leg: bool | None = None
     params: tuple[tuple[str, object], ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.ticker, str) or not self.ticker:
+        if not isinstance(self.class_ticker, ClassTicker):
+            raise TypeError(
+                "ContractSpec.class_ticker must be a ClassTicker"
+            )
+        if not isinstance(self.ticker, Ticker):
+            raise TypeError("ContractSpec.ticker must be a Ticker")
+        if not self.class_ticker.value:
+            raise ValueError(
+                "ContractSpec.class_ticker must be a non-empty string"
+            )
+        if not self.ticker.value:
             raise ValueError("ContractSpec.ticker must be a non-empty string")
         if not isinstance(self.params, tuple):
             raise TypeError(
@@ -213,10 +244,15 @@ class StructureSpec:
     the owning :class:`Action`.  The structure's id is engine-assigned, so a
     content structure carries none -- a reference to an *existing* structure is
     what :attr:`Action.structure_id` is for.
+
+    ``reference_price_date`` is the observation date of the reference price used
+    to calculate the quantity (lots/shares) for this structure's legs.  ``None``
+    if the signal sized by other means.
     """
 
     legs: tuple[LegSpec, ...] = ()
     tags: tuple[str, ...] = ()
+    reference_price_date: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "legs", tuple(self.legs or ()))
@@ -268,6 +304,10 @@ class Action:
     on a partial add; the converter validates it against the book.  A
     partial-unwind ``size`` upper bound (``< |anchor_current|``) is
     *conversion-time*: it needs the book, so it is not enforced here.
+
+    ``action_id`` is minted by the log at emission, exactly like
+    :attr:`ActionGroup.action_group_id`: a signal leaves it ``None``.  The
+    field sits last so positional construction keeps its meaning.
     """
 
     type: ActionType
@@ -275,6 +315,7 @@ class Action:
     trade_id: str | None = None
     structure_id: str | None = None
     size: float | None = None
+    action_id: str | None = None      # minted by the log at emission
 
     def __post_init__(self):
         object.__setattr__(self, "type", ActionType(self.type))
@@ -377,14 +418,16 @@ class ActionGroup:
     """One strategic decision producing one or more Actions.
 
     A strategy may emit multiple ActionGroups per loop day — one per decision.
-    The single-action subset emits exactly one Action per group; the tuple shape
-    is the schema's, and the pipeline (not this class) gates groups with more
-    than one Action.
+    A group's actions are converted into one ``OrderGroup`` and committed
+    atomically in emission order; the tuple shape is the schema's and imposes no
+    single-action cap.
 
     ``action_group_id`` / ``emission_date`` are assigned by the log at emission.
     There is deliberately **no** group-level ``tags``: trade-level tags ride
     :class:`TradeSpec`, and there is no replacement-lineage field (replacement
-    belongs to the scaling rule, which is future work).
+    belongs to the scaling rule, which is future work).  There is also no
+    group-level sizing date: a group may span structures sized on different
+    days, so the reference observation rides each :class:`StructureSpec`.
     """
 
     provenance: str
@@ -406,95 +449,101 @@ class ActionGroup:
 
 
 class ActionGroupRecord:
-    """One emitted ActionGroup plus its downstream facts.
+    """One emitted ActionGroup plus its downstream execution facts.
 
-    The record is created by :meth:`ActionGroupLog.append`, which mints
-    ``action_ids`` parallel to ``action_group.actions``.  Its facts --
-    ``order_ids``, ``order_outcomes`` and ``group_note`` -- are written exactly
-    once, together, by :meth:`finalize`; there is no other mutation path.  The
+    The record is created by :meth:`ActionGroupLog.append`, which stamps
+    ``action_group_id`` / ``emission_date`` and one ``action_id`` per action.
+    ``action_ids`` is therefore **derived** from the actions, never stored
+    beside them: there is no parallel array to keep in step.  Its facts --
+    ``outcome`` and ``per_action_fill_status`` -- are written exactly once,
+    together, by :meth:`finalize`; there is no other mutation path.  The
     record is never removed from the log.
 
     Write-once is tracked by a private ``_finalized`` flag, never by a data
-    field: ``order_ids`` is a fact, and a fact must not double as state.
+    field: a fact and a state flag must not share a field.
+
+    ``per_action_fill_status`` is
+    ``{action_id: {trade_id: {structure_id: LegFill tuple}}}``: both ids the
+    commit minted or addressed sit under the action that produced them, at the
+    depth the book has -- action -> trade -> structure.  The innermost level is
+    a dict of structures, not one structure: a whole-book ``UNWIND`` closes
+    every structure of every trade.  The map is empty for a ``BLOCKED`` group
+    (commit never runs for one).  A per-trade view is a function over this log
+    (``ActionGroupLog.by_trade``), never a second record type.
     """
 
     __slots__ = (
         "action_group",
-        "_action_ids",
         "_finalized",
-        "_order_ids",
-        "_order_outcomes",
-        "_group_note",
+        "_outcome",
+        "_per_action_fill_status",
     )
 
-    def __init__(
-        self, action_group: ActionGroup, action_ids: tuple[str, ...]
-    ):
-        action_ids = tuple(action_ids)
-        if len(action_ids) != len(action_group.actions):
-            raise ValueError(
-                "action_ids must be parallel to action_group.actions"
-            )
+    def __init__(self, action_group: ActionGroup):
+        for action in action_group.actions:
+            if action.action_id is None:
+                raise ValueError(
+                    f"ActionGroup {action_group.action_group_id!r} carries an "
+                    f"unstamped action; ids are minted by "
+                    f"ActionGroupLog.append"
+                )
         self.action_group = action_group
-        self._action_ids = action_ids
         self._finalized = False
-        self._order_ids: tuple[str, ...] = ()
-        self._order_outcomes: tuple[OrderOutcome, ...] = ()
-        self._group_note: str | None = None
+        self._outcome: ExecutionOutcome | None = None
+        self._per_action_fill_status: dict = {}
 
     @property
     def action_ids(self) -> tuple[str, ...]:
-        return self._action_ids
+        """The actions' own ids, in emission order (derived, not stored)."""
+        return tuple(action.action_id for action in self.action_group.actions)
 
     @property
-    def order_ids(self) -> tuple[str, ...]:
-        return self._order_ids
+    def outcome(self) -> ExecutionOutcome | None:
+        return self._outcome
 
     @property
-    def order_outcomes(self) -> tuple[OrderOutcome, ...]:
-        return self._order_outcomes
-
-    @property
-    def group_note(self) -> str | None:
-        return self._group_note
+    def per_action_fill_status(self) -> dict:
+        return self._per_action_fill_status
 
     def finalize(
         self,
-        order_ids: tuple[str, ...],
-        order_outcomes: tuple[OrderOutcome, ...],
-        group_note: str | None = None,
+        outcome: ExecutionOutcome,
+        per_action_fill_status: dict,
     ) -> None:
         """Write the record's facts exactly once, enforcing their invariants.
 
-        ``order_ids`` must be non-empty and parallel to ``order_outcomes``;
-        every outcome must be an :class:`~backtester.orders.OrderOutcome`; and
-        ``group_note`` must be a string or ``None``.  Raises ``RuntimeError``
-        on a second call.  Validation happens **before** ``_finalized`` is
-        set, so a failed call leaves the record unfinalized and a later valid
-        call succeeds.
+        A ``FILLED`` record keys ``per_action_fill_status`` by every
+        ``action_id``, each value a dict of
+        ``trade_id -> {structure_id: fills}``; a ``BLOCKED`` record carries
+        ``{}``.  Validation is **shape, not content**: every action id must be
+        present and every value must be a dict, so an empty inner dict is a
+        legal value -- ``finalize`` does not require the map to describe a
+        trade.  Raises ``RuntimeError`` on a second call.  Validation happens
+        **before** ``_finalized`` is set, so a failed call leaves the record
+        unfinalized and a later valid call succeeds.
         """
         if self._finalized:
             raise RuntimeError("ActionGroupRecord.finalize is write-once")
-        order_ids = tuple(order_ids)
-        order_outcomes = tuple(order_outcomes)
-        if group_note is not None and not isinstance(group_note, str):
-            raise TypeError("group_note must be a string or None")
-        if not order_ids:
-            raise ValueError("finalize requires at least one order_id")
-        if len(order_ids) != len(order_outcomes):
+        if not isinstance(outcome, ExecutionOutcome):
+            raise TypeError("outcome must be an ExecutionOutcome")
+        if not isinstance(per_action_fill_status, dict):
+            raise TypeError("per_action_fill_status must be a dict")
+        if outcome is ExecutionOutcome.FILLED:
+            if set(per_action_fill_status) != set(self.action_ids):
+                raise ValueError(
+                    "per_action_fill_status must key every action_id"
+                )
+            for value in per_action_fill_status.values():
+                if not isinstance(value, dict):
+                    raise TypeError(
+                        "per_action_fill_status values must be dicts"
+                    )
+        elif per_action_fill_status:
             raise ValueError(
-                "order_outcomes must be parallel to order_ids"
+                "a blocked group carries an empty per_action_fill_status"
             )
-        if any(
-            not isinstance(outcome, OrderOutcome)
-            for outcome in order_outcomes
-        ):
-            raise TypeError(
-                "order_outcomes must hold OrderOutcome values"
-            )
-        self._order_ids = order_ids
-        self._order_outcomes = order_outcomes
-        self._group_note = group_note
+        self._outcome = outcome
+        self._per_action_fill_status = dict(per_action_fill_status)
         self._finalized = True
 
 
@@ -504,7 +553,7 @@ class AggregationContext:
 
     Frozen: a mutable context handed to every rule would be a cross-rule
     contamination hazard.  ``date`` is the loop day T; ``action_group_log`` is
-    the run's log (rules may read any strategy's records), ``position_books``
+    the run's log (rules may read any strategy's records), ``position_book``
     the T-1 position snapshot, ``calendar`` the run's provider and ``config``
     the run's :class:`~backtester.backtest_engine.BacktestConfig`.
     ``execution_log`` is the run's live execution log (``None`` is legal for
@@ -513,7 +562,7 @@ class AggregationContext:
 
     date: str
     action_group_log: "ActionGroupLog"
-    execution_log: "ExecutionLog | None"
-    position_books: "PositionBooks"
+    execution_log: "ExecutionGroupLog | None"
+    position_book: "PositionBook"
     calendar: "CalendarProvider | None"
     config: "BacktestConfig | None"

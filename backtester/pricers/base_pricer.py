@@ -1,60 +1,90 @@
 from abc import ABC, abstractmethod
+
+from backtester.identifiers import ClassTicker, Ticker
 from backtester.instruments import Contract
 
 
 class BasePricer(ABC):
     _INFRA_KEYS = {
+        "class_ticker",
         "ticker",
         "size",
         "multiplier",
         "currency",
         "asset_class",
-        "tags",
+        "underlying",
+        "instrument",
         "structure_id",
         "leg_id",
-        "cost_leg",
-        "trading_calendar_code",
-        "settlement_calendar_codes",
     }
 
-    def __init__(self, ticker_to_calendar_code=None):
-        #: Ticker -> holiday calendar code, injected by the caller (Task 5b-2).
-        #: The pricer only stamps it onto the ``Contract``; it performs no
-        #: calendar math and holds no feed for it.  A defensively copied dict,
-        #: so later mutation by the caller cannot retroactively change a
-        #: stamped Contract.
-        self._ticker_to_calendar_code = dict(ticker_to_calendar_code or {})
-
     def _build_contract(self, resolved: dict) -> Contract:
+        """Wrap the two identifiers at the dict -> object boundary.
+
+        Both are direct-indexed: a resolved leg dict always carries them, and
+        a ``.get`` default would put ``None`` into a required field silently
+        instead of failing here.
+        """
         params = {
             k: v for k, v in resolved.items() if k not in self._INFRA_KEYS
         }
-        ticker = resolved.get("ticker", "")
-        return Contract(
-            ticker=ticker,
-            asset_class=resolved.get("asset_class", "equity"),
-            multiplier=resolved.get("multiplier", 1.0),
-            currency=resolved.get("currency", "USD"),
-            trading_calendar_code=self._ticker_to_calendar_code.get(ticker),
-            settlement_calendar_codes=(),
-            params=params,
-        )
+        kwargs = {
+            "class_ticker": ClassTicker(resolved["class_ticker"]),
+            "ticker": Ticker(resolved["ticker"]),
+            "asset_class": resolved.get("asset_class", "equity"),
+            "underlying": resolved.get("underlying"),
+            "instrument": resolved.get("instrument", "spot"),
+            "multiplier": resolved.get("multiplier", 1.0),
+            "currency": resolved.get("currency", "USD"),
+            "params": params,
+        }
+        return Contract(**kwargs)
 
     @abstractmethod
     def price(self, contract: Contract, date: str) -> float | None:
         ...
 
     @abstractmethod
-    def valuation_data(
+    def risk_measures(
         self, contract: Contract, date: str, measures: list[str]
     ) -> dict[str, float] | None:
+        """One value per requested measure, for this contract and date, **per
+        unit**: the same convention as ``price()``, with no size and no
+        multiplier applied.  The engine scales it into position risk.
+
+        Measures must be additive -- they are summed across the legs of a
+        structure -- so curve points, forwards, vols and rates belong to
+        ``pricing_inputs``.
+        """
         ...
 
     @abstractmethod
     def resolve_instrument(
-        self, leg_dict: dict, date: str
+        self, leg_dict: dict, trade_date: str
     ) -> Contract | None:
+        """Resolve ``ContractSpec`` intent into a possibly-partial contract.
+
+        ``trade_date`` is the **trade date (T)** -- the anchor for calendar and
+        settlement arithmetic (a ``1M`` tenor matures one month from T).  It is
+        not a decision vintage: a pricer needing T-1 reference data (PIT) takes
+        an explicit ``as_of``, so look-ahead cannot hide behind the trade date
+        (design_notes §3.6, §7).
+        """
         ...
+
+    def complete_contract(self, contract: Contract, date: str) -> Contract:
+        """Complete T-live fields at execution time.
+
+        Default: no-op -- instruments with no T-live fields (equity, futures,
+        FX forwards) are complete after ``resolve_instrument``.  A pricer with
+        a T-live resolved term (e.g. a future FX/OTC option's ``strike``)
+        overrides this and returns
+        ``dataclasses.replace(contract, params={**contract.params,
+        "strike": value})`` when the term is not yet set.  Resolved T-live
+        terms live in ``params``, not in separate ``Contract`` fields, so they
+        remain inside the pricer cache key (design_notes §3.6).
+        """
+        return contract
 
     @abstractmethod
     def pricing_inputs(

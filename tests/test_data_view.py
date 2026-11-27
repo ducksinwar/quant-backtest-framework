@@ -1,15 +1,11 @@
-"""DataView: the T-1 window, cutoff enforcement and calendar scoping (Task 5a).
+"""DataView: the T-1 window, cutoff enforcement and feed-masked data.
 
-The calendar-scoping tests are pivoted on a **real** anomalous day found in the
-committed fixtures.  Sweeping all 6,716 union-calendar loop days (2000-2025) for
-the four example tickers turned up 12 days where a price CSV holds a row on a
-day the holiday file calls a holiday -- 2800.HK 2013-08-14 (+ 2016-08-02,
-2016-10-21, 2017-08-23, 2017-12-27, 2018-09-17, 2023-12-27) and SXRT.DE
-2015-12-25 (+ 2017-06-05, 2017-10-03).  Clamping a series end to
-``prev_valid_day`` therefore *dropped* rows the Phase 1 path kept and shifted
-the moving averages, which is exactly why ``get_series`` end-clamps to the
-cutoff and never consults the calendar.  ``TestRealAnomalousDay`` pins that on
-the real files; the synthetic fixture below mirrors the same day.
+The ``DataFeed`` masks calendar-invalid rows and reindexes valid days, so
+``DataView`` performs no calendar math: it enforces the cutoff and resolves
+dates only.  The committed fixtures hold 12 anomalous rows (2800.HK 2013-08-14
++ 6 more; SXRT.DE 2015-12-25 + 4 more).  These are masked from both
+``get_value`` and ``get_series``; ``TestRealAnomalousDay`` pins the masking on
+the real files.
 """
 
 from pathlib import Path
@@ -17,7 +13,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from backtester.calendar_provider import CalendarProvider
 from backtester.data.csv_backend import CsvBackend
 from backtester.data.data_feed import DataFeed
 from backtester.data_view import DataView, DataViewCutoffError
@@ -41,6 +36,14 @@ def env(tmp_path):
     """
     (tmp_path / "holidays").mkdir()
     (tmp_path / "holidays" / "HK.csv").write_text(f"date\n{ANOMALY_DAY}\n")
+    (tmp_path / "instruments.csv").write_text(
+        "class_ticker,underlying,asset_class,instrument,currency,"
+        "multiplier,tradable_calendar\n"
+        "TEST,TEST,equity,spot,USD,1.0,HK\n"
+    )
+    (tmp_path / "series_meta.csv").write_text(
+        "ticker,calendar\nTEST,HK\n"
+    )
     (tmp_path / "TEST_eod.csv").write_text(
         "date,close\n"
         "2013-08-09,100.0\n"
@@ -49,43 +52,33 @@ def env(tmp_path):
         f"{ANOMALY_DAY},103.0\n"
         f"{ANOMALY_LOOP_DAY},104.0\n"
     )
-    feed = DataFeed(CsvBackend(base_dir=str(tmp_path)))
-    return feed, CalendarProvider(feed)
-
-
-HK_MAP = {"TEST": "HK"}
+    return DataFeed(CsvBackend(base_dir=str(tmp_path)))
 
 
 def _view(
     feed,
-    calendar,
     date=ANOMALY_LOOP_DAY,
     cutoff=ANOMALY_DAY,
-    mapping=None,
-    max_staleness_days=7,
 ):
     return DataView(
         feed,
         date=date,
         cutoff=cutoff,
-        calendar=calendar,
-        ticker_to_calendar_code=mapping,
-        max_staleness_days=max_staleness_days,
     )
 
 
 class TestConstruction:
     def test_exposes_date_and_cutoff(self):
-        view = _view(None, None)
+        view = _view(None)
         assert view.date == ANOMALY_LOOP_DAY
         assert view.cutoff == ANOMALY_DAY
         assert view.dataset == "eod_prices"
 
     def test_cutoff_on_or_after_the_loop_day_is_rejected(self):
         with pytest.raises(ValueError, match="not before the loop day"):
-            _view(None, None, date=ANOMALY_DAY, cutoff=ANOMALY_DAY)
+            _view(None, date=ANOMALY_DAY, cutoff=ANOMALY_DAY)
         with pytest.raises(ValueError, match="not before the loop day"):
-            _view(None, None, date="2013-08-15", cutoff="2013-08-16")
+            _view(None, date="2013-08-15", cutoff="2013-08-16")
 
     @pytest.mark.parametrize("field", ["date", "cutoff"])
     def test_empty_dates_are_rejected(self, field):
@@ -93,18 +86,23 @@ class TestConstruction:
         with pytest.raises(ValueError):
             DataView(None, **kwargs)
 
-    def test_mapping_is_copied(self):
-        mapping = dict(HK_MAP)
-        view = _view(None, None, mapping=mapping)
-        mapping["TEST"] = "US"
-        assert view.calendar_code_for("TEST") == "HK"
-        assert view.calendar_code_for("OTHER") is None
+    def test_calendar_code_for_is_gone(self):
+        # Scoping resolves the series' data calendar in the feed; there is
+        # no per-view ticker -> code map any more.
+        assert not hasattr(_view(None), "calendar_code_for")
+
+    def test_calendar_parameter_is_gone(self):
+        # Calendar masking is the feed's job; the view takes no calendar.
+        import inspect
+
+        params = inspect.signature(DataView.__init__).parameters
+        assert "calendar" not in params
 
 
 class TestCutoffEnforcement:
     def test_get_price_raises_beyond_the_cutoff(self):
         feed = MagicMock()
-        view = _view(feed, None)
+        view = _view(feed)
         with pytest.raises(DataViewCutoffError) as excinfo:
             view.get_price("TEST", ANOMALY_LOOP_DAY)
         assert isinstance(excinfo.value, ValueError)
@@ -112,192 +110,154 @@ class TestCutoffEnforcement:
         feed.get_value.assert_not_called()
 
     def test_get_price_raises_for_a_date_after_the_loop_day_too(self):
-        view = _view(MagicMock(), None)
+        view = _view(MagicMock())
         with pytest.raises(DataViewCutoffError):
             view.get_price("TEST", "2014-01-01")
 
     def test_get_price_at_the_cutoff_is_allowed(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
-        assert view.get_price("TEST", ANOMALY_DAY) == 103.0
+        # The anomaly day is an HK holiday; the feed masks it.
+        view = _view(env)
+        assert view.get_price("TEST", ANOMALY_PREV) == 102.0
+        assert view.get_price("TEST", ANOMALY_DAY) is None
+        # With no explicit date, the default skips the masked cutoff day and
+        # resolves to the prior actual observation.
+        assert view.get_price("TEST") == 102.0
 
     def test_get_series_clamps_end_to_the_cutoff(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
+        view = _view(env)
         for end in (None, "2014-01-01"):
             series = view.get_series("TEST", "2013-01-01", end)
-            assert list(series.index) == [
+            available = series.dropna()
+            assert list(available.index) == [
                 "2013-08-09",
                 "2013-08-12",
                 ANOMALY_PREV,
-                ANOMALY_DAY,
             ]
-            assert series.index[-1] == view.cutoff
+            assert series.index[-1] == ANOMALY_PREV
 
     def test_get_series_beyond_the_cutoff_is_empty_not_an_error(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
+        view = _view(env)
         assert view.get_series("TEST", "2013-09-01", "2013-10-01").empty
 
 
 class TestSeriesWindow:
     def test_start_is_never_clamped_and_a_short_series_is_returned(self, env):
-        """A pre-backtest lookback keeps working and simply starts later."""
-        feed, calendar = env
-        view = _view(feed, calendar)
+        """A pre-backtest lookback keeps working; leading rows are NaN."""
+        view = _view(env)
         series = view.get_series("TEST", "1990-01-01", ANOMALY_PREV)
-        assert list(series.index) == ["2013-08-09", "2013-08-12", ANOMALY_PREV]
+        available = series.dropna()
+        assert list(available.index) == [
+            "2013-08-09", "2013-08-12", ANOMALY_PREV
+        ]
+        assert series.index[0] == "1990-01-01"  # dense, NaN-padded
 
-    def test_rows_are_never_filtered_by_calendar(self, env):
-        """The anomaly day is an HK holiday and its row still comes back."""
-        feed, calendar = env
-        scoped = _view(feed, calendar, mapping=HK_MAP)
-        unscoped = _view(feed, calendar)
-
-        scoped_series = scoped.get_series("TEST", "2013-08-01", None)
-        assert ANOMALY_DAY in scoped_series.index
-        assert scoped_series.index[-1] == ANOMALY_DAY
-        assert scoped_series.equals(
-            unscoped.get_series("TEST", "2013-08-01", None)
-        )
+    def test_holiday_rows_are_masked_from_the_series(self, env):
+        """The anomaly day is an HK holiday and its row is excluded."""
+        view = _view(env)
+        series = view.get_series("TEST", "2013-08-01", None)
+        assert ANOMALY_DAY not in series.index
+        assert series.index[-1] == ANOMALY_PREV
 
     def test_series_start_after_end_is_empty(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
+        view = _view(env)
         assert view.get_series("TEST", ANOMALY_DAY, ANOMALY_PREV).empty
 
-    def test_unknown_ticker_is_empty(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
-        assert view.get_series("NOPE", None, None).empty
+    def test_unknown_ticker_raises(self, env):
+        view = _view(env)
+        with pytest.raises(FileNotFoundError, match="series_meta"):
+            view.get_series("NOPE", None, None)
+
+
+class TestIsoNormalization:
+    """Date-like arguments are normalized to ``YYYY-MM-DD`` on entry."""
+
+    def test_get_price_normalizes_a_time_component(self, env):
+        view = _view(env)
+        assert view.get_price("TEST", f"{ANOMALY_PREV} 23:59:59") == 102.0
+
+    def test_get_price_normalizes_a_timezone_suffix(self, env):
+        view = _view(env)
+        assert (
+            view.get_price("TEST", f"{ANOMALY_PREV}T12:00:00+08:00") == 102.0
+        )
+
+    def test_get_series_normalizes_both_bounds(self, env):
+        view = _view(env)
+        series = view.get_series(
+            "TEST",
+            f"{ANOMALY_PREV} 00:00:00",
+            f"{ANOMALY_DAY} 23:59:59",
+        )
+        assert list(series.index) == [ANOMALY_PREV]
+
+    def test_get_series_end_beyond_cutoff_still_clamps(self, env):
+        view = _view(env)
+        series = view.get_series(
+            "TEST", "2013-08-09 00:00:00", "2014-01-01 00:00:00"
+        )
+        assert series.index[-1] == ANOMALY_PREV
 
 
 class TestReferencePrice:
     """``reference_price`` is the T-1 sizing read; there is no look-ahead."""
 
     def test_returns_the_t_minus_1_close_when_t_is_present(self, env):
-        """Test A: T's row exists (104.0) but only the cutoff row (103.0) is used."""
-        feed, calendar = env
-        view = _view(feed, calendar)
-        # The loop day's own row is in the feed...
-        assert feed.get_value("eod_prices", ANOMALY_LOOP_DAY, "TEST") == 104.0
-        # ...yet the loop day is structurally unreadable through the view...
+        """Test A: T's row (104.0) is unreadable; cutoff is a holiday (masked)."""
+        view = _view(env)
+        assert env.get_value("eod_prices", ANOMALY_LOOP_DAY, "TEST") == 104.0
         with pytest.raises(DataViewCutoffError):
             view.get_price("TEST", view.date)
-        # ...and sizing uses T-1, not T.
-        assert view.reference_price("TEST") == 103.0
-
-    def test_mapped_ticker_uses_the_previous_calendar_valid_close(self, env):
-        """The HK calendar closes the cutoff day, so the reference is 08-13."""
-        feed, calendar = env
-        view = _view(feed, calendar, mapping=HK_MAP)
+        # The cutoff day is an HK holiday, so the last observation is 08-13.
         assert view.reference_price("TEST") == 102.0
 
     def test_falls_back_to_an_earlier_row_when_t_minus_1_is_missing(self, env):
         """Test B: no rows on 08-17/08-16, so the last row (08-15) is used."""
-        feed, calendar = env
-        view = _view(feed, calendar, date="2013-08-18", cutoff="2013-08-17")
+        view = _view(env, date="2013-08-18", cutoff="2013-08-17")
         assert view.reference_price("TEST") == 104.0
 
     def test_none_when_there_is_no_observation_at_or_before_the_cutoff(self, env):
-        """Test C: ``None`` has two causes -- no observation at all, or a last
-        observation older than ``max_staleness_days``.  Here there is no row."""
-        feed, calendar = env
-        view = _view(feed, calendar, date="2013-08-09", cutoff="2013-08-08")
+        """Test C: no observation at or before the cutoff."""
+        view = _view(env, date="2013-08-09", cutoff="2013-08-08")
         assert view.reference_price("TEST") is None
 
     def test_requires_a_feed(self):
         with pytest.raises(RuntimeError, match="no data feed"):
-            _view(None, None).reference_price("TEST")
+            _view(None).reference_price("TEST")
 
 
-class TestReferencePriceStaleness:
-    """B2: ``reference_price`` is bounded by ``max_staleness_days``."""
+class TestReferencePriceMaskedSeries:
+    """``reference_price`` is the last observation of the masked series."""
 
-    def test_mapped_ticker_gap_within_bound_falls_back(self, env):
-        """The mapped calendar day has no row; the last data row is used."""
-        feed, calendar = env
-        # Loop day 08-18 makes 08-16 (Fri) the calendar-valid day, which has no
-        # row; the fallback ignores the calendar and takes 08-15 (3 days old).
-        view = _view(
-            feed,
-            calendar,
-            date="2013-08-18",
-            cutoff="2013-08-17",
-            mapping=HK_MAP,
+    def test_masks_the_freshest_observation_and_reports_its_date(self, env):
+        view = _view(env)
+        assert view.reference_price("TEST") == 102.0
+        assert view.reference_price_date("TEST") == ANOMALY_PREV
+
+    def test_reads_through_the_feed_point_lookup(self):
+        feed = MagicMock()
+        feed.get_latest_observation.return_value = (12.5, ANOMALY_PREV)
+        view = _view(feed)
+        assert view.reference_price("TEST") == 12.5
+        assert view.reference_price_date("TEST") == ANOMALY_PREV
+        feed.get_latest_observation.assert_called_with(
+            "eod_prices", ANOMALY_DAY, "TEST"
         )
-        assert view.reference_price("TEST") == 104.0
+        feed.get_series.assert_not_called()
 
-    def test_mapped_ticker_gap_beyond_bound_returns_none(self, env):
-        feed, calendar = env
-        # The last row is 08-15 and the cutoff is 08-26: an 11-day gap.
-        view = _view(
-            feed,
-            calendar,
-            date="2013-08-27",
-            cutoff="2013-08-26",
-            mapping=HK_MAP,
-        )
+    def test_full_outage_returns_none_and_none_date(self, env):
+        view = _view(env, date="2013-08-09", cutoff="2013-08-08")
         assert view.reference_price("TEST") is None
+        assert view.reference_price_date("TEST") is None
 
-    def test_unmapped_and_mapped_parity_on_gap(self, env):
-        feed, calendar = env
-        within = {"date": "2013-08-18", "cutoff": "2013-08-17"}
-        mapped = _view(feed, calendar, mapping=HK_MAP, **within)
-        unmapped = _view(feed, calendar, **within)
-        assert (
-            mapped.reference_price("TEST")
-            == unmapped.reference_price("TEST")
-            == 104.0
-        )
-
-        beyond = {"date": "2013-08-27", "cutoff": "2013-08-26"}
-        mapped = _view(feed, calendar, mapping=HK_MAP, **beyond)
-        unmapped = _view(feed, calendar, **beyond)
-        assert mapped.reference_price("TEST") is None
-        assert unmapped.reference_price("TEST") is None
-
-    def test_reference_price_at_exact_bound(self, env):
-        """A gap of exactly ``max_staleness_days`` is inclusive."""
-        feed, calendar = env
-        # 08-22 is exactly 7 days after the last row (08-15).
-        view = _view(
-            feed,
-            calendar,
-            date="2013-08-23",
-            cutoff="2013-08-22",
-            mapping=HK_MAP,
-        )
-        assert view.reference_price("TEST") == 104.0
-
-    def test_max_staleness_days_zero(self, env):
-        """A zero bound restricts sizing to the cutoff day itself."""
-        feed, calendar = env
-        at_cutoff = _view(
-            feed,
-            calendar,
-            date=ANOMALY_LOOP_DAY,
-            cutoff=ANOMALY_DAY,
-            max_staleness_days=0,
-        )
-        assert at_cutoff.reference_price("TEST") == 103.0
-
-        gap = _view(
-            feed,
-            calendar,
-            date="2013-08-18",
-            cutoff="2013-08-17",
-            max_staleness_days=0,
-        )
-        assert gap.reference_price("TEST") is None
-
-    def test_negative_max_staleness_days_raises(self):
-        with pytest.raises(ValueError, match="max_staleness_days"):
+    def test_no_staleness_bound_exists(self):
+        view = _view(None)
+        assert not hasattr(view, "_max_staleness_days")
+        with pytest.raises(TypeError):
             DataView(
                 None,
                 date=ANOMALY_LOOP_DAY,
                 cutoff=ANOMALY_DAY,
-                max_staleness_days=-1,
+                max_staleness_days=7,
             )
 
 
@@ -306,48 +266,55 @@ class TestNoFeed:
 
     def test_get_price_requires_a_feed(self):
         with pytest.raises(RuntimeError, match="no data feed"):
-            _view(None, None).get_price("TEST", ANOMALY_DAY)
+            _view(None).get_price("TEST", ANOMALY_DAY)
 
     def test_get_series_requires_a_feed(self):
         with pytest.raises(RuntimeError, match="no data feed"):
-            _view(None, None).get_series("TEST")
-
-    def test_last_valid_day_requires_a_feed(self):
-        with pytest.raises(RuntimeError, match="no data feed"):
-            _view(None, None).last_valid_day("TEST")
+            _view(None).get_series("TEST")
 
 
-class TestLastValidDay:
-    def test_mapped_ticker_uses_prev_valid_day(self, env):
-        """The HK calendar closes the anomaly day, so the last valid day is 08-13."""
-        feed, calendar = env
-        view = _view(feed, calendar, mapping=HK_MAP)
-        assert view.last_valid_day("TEST") == ANOMALY_PREV
+class TestGetPriceDefault:
+    def test_uses_the_last_actual_observation(self, env):
+        """The feed masks the holiday, so the default read is 08-13."""
+        view = _view(env)
         assert view.get_price("TEST") == 102.0
 
-    def test_unmapped_ticker_is_data_presence_only(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar)
-        assert view.last_valid_day("TEST") == ANOMALY_DAY
-        assert view.get_price("TEST") == 103.0
-
-    def test_last_valid_day_is_clamped_to_the_cutoff(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar, cutoff="2013-08-12", mapping=HK_MAP)
-        assert view.last_valid_day("TEST") == "2013-08-12"
-
-    def test_mapped_price_on_a_calendar_invalid_day_is_none(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar, mapping=HK_MAP)
+    def test_price_on_a_calendar_invalid_day_is_none(self, env):
+        view = _view(env)
         assert view.get_price("TEST", ANOMALY_DAY) is None
-        # Unscoped, the same request is answered from data presence.
-        assert _view(feed, calendar).get_price("TEST", ANOMALY_DAY) == 103.0
 
-    def test_no_data_at_all(self, env):
-        feed, calendar = env
-        view = _view(feed, calendar, mapping=HK_MAP)
-        assert view.last_valid_day("NOPE") is None
-        assert view.get_price("NOPE") is None
+    def test_unmapped_ticker_fails_loud(self, env):
+        view = _view(env)
+        with pytest.raises(FileNotFoundError, match="series_meta"):
+            view.get_price("NOPE")
+
+
+class TestTrailingGap:
+    """``get_price(as_of=None)`` skips a trailing ``NaN`` on a valid day."""
+
+    @pytest.fixture
+    def feed(self, tmp_path):
+        # ``2024-06-12`` is calendar-valid but has no observation; without the
+        # trailing skip the reference would be that row.
+        (tmp_path / "holidays").mkdir()
+        (tmp_path / "holidays" / "US.csv").write_text("date\n")
+        (tmp_path / "series_meta.csv").write_text(
+            "ticker,calendar\nTEST,US\n"
+        )
+        (tmp_path / "TEST_eod.csv").write_text(
+            "date,close\n"
+            "2024-06-10,10.0\n"
+            "2024-06-11,20.0\n"
+            "2024-06-12,\n"
+        )
+        return DataFeed(CsvBackend(base_dir=str(tmp_path)))
+
+    def test_get_price_skips_the_trailing_nan_day(self, feed):
+        view = _view(feed, date="2024-06-13", cutoff="2024-06-12")
+        # ``as_of=None`` resolves to the prior actual observation, 06-11.
+        assert view.get_price("TEST") == 20.0
+        assert view.reference_price("TEST") == 20.0
+        assert view.reference_price_date("TEST") == "2024-06-11"
 
 
 @pytest.mark.skipif(
@@ -368,32 +335,21 @@ class TestRealAnomalousDay:
             feed,
             date=ANOMALY_LOOP_DAY,
             cutoff=ANOMALY_DAY,
-            calendar=CalendarProvider(feed),
-            ticker_to_calendar_code={"2800.HK": "HK"},
         )
 
     def test_the_anomaly_exists_in_the_committed_fixtures(self, feed):
         assert ANOMALY_DAY in feed.get_holiday_dates("HK")
-        assert (
-            ANOMALY_DAY
-            in feed.get_series("eod_prices", None, None, "2800.HK").index
-        )
+        assert ANOMALY_DAY not in feed.get_series(
+            "eod_prices", None, None, "2800.HK"
+        ).index
+        assert feed.get_value("eod_prices", ANOMALY_DAY, "2800.HK") is None
 
-    def test_series_keeps_the_row_the_calendar_calls_a_holiday(self, view, feed):
+    def test_series_masks_the_row_the_calendar_calls_a_holiday(self, view, feed):
         series = view.get_series("2800.HK", "2013-01-01", None)
-        assert ANOMALY_DAY in series.index
-        assert series.index[-1] == ANOMALY_DAY  # clamped to the cutoff only
-        assert series.loc[ANOMALY_DAY] == feed.get_value(
-            "eod_prices", ANOMALY_DAY, "2800.HK"
-        )
+        assert ANOMALY_DAY not in series.index
+        assert series.index[-1] == ANOMALY_PREV
 
-    def test_scoped_last_valid_day_is_the_previous_observable_day(
-        self, view, feed
-    ):
-        assert view.last_valid_day("2800.HK") == ANOMALY_PREV
+    def test_default_price_is_the_previous_observable_day(self, view, feed):
         assert view.get_price("2800.HK") == feed.get_value(
             "eod_prices", ANOMALY_PREV, "2800.HK"
         )
-        # ...while an unscoped view answers from data presence, as Phase 1 did.
-        unscoped = DataView(feed, date=ANOMALY_LOOP_DAY, cutoff=ANOMALY_DAY)
-        assert unscoped.last_valid_day("2800.HK") == ANOMALY_DAY

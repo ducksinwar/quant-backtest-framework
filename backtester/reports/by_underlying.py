@@ -10,7 +10,7 @@ from backtester.reports._base import BaseReport
 class ByUnderlyingReport(BaseReport):
     requires_local_currency = True
 
-    def build(self, summary, trades, leg_data, report_config, output_name,
+    def build(self, summary, trades, structure_data, report_config, output_name,
               fx_series):
         from backtester.reports import REPORTS
 
@@ -18,17 +18,17 @@ class ByUnderlyingReport(BaseReport):
         include = cfg.get("include") or {}
         currency = cfg.get("currency", "base")
 
-        if summary._base_leg_data:
+        if summary._base_structure_data:
             trade_ids = {t.trade_id for t in trades}
             base_dataset = [
-                d for d in summary._base_leg_data if d["trade_id"] in trade_ids
+                d for d in summary._base_structure_data if d["trade_id"] in trade_ids
             ]
         else:
-            base_dataset = leg_data
+            base_dataset = structure_data
         if currency == "local":
-            datasets = [(None, leg_data)]
+            datasets = [(None, structure_data)]
         elif currency == "both":
-            datasets = [(fx_series, base_dataset), (None, leg_data)]
+            datasets = [(fx_series, base_dataset), (None, structure_data)]
         else:  # "base" (default)
             datasets = [(fx_series, base_dataset)]
 
@@ -37,31 +37,46 @@ class ByUnderlyingReport(BaseReport):
         results: dict[str, pd.DataFrame] = {}
 
         for sub_fx, dataset in datasets:
-            by_ticker: dict[str, list[dict]] = defaultdict(list)
+            by_underlying: dict[str, list[dict]] = defaultdict(list)
             for d in dataset:
-                by_ticker[d["ticker"]].append(d)
+                by_underlying[d["underlying"]].append(d)
 
-            is_secondary_local_pass = dataset is leg_data and currency == "both"
-            for ticker, ticker_leg_data in by_ticker.items():
-                if (
-                    is_secondary_local_pass
-                    and ticker_leg_data[0]["currency"] == summary._base_currency
+            is_secondary_local_pass = dataset is structure_data and currency == "both"
+            for underlying, group in by_underlying.items():
+                # An underlying that spans currencies is base-only: the base
+                # dataset is already converted per structure, so no single fx_
+                # column applies and no local report is produced.
+                currencies = {d["currency"] for d in group}
+                spans_currencies = len(currencies) > 1
+
+                if spans_currencies and currency == "local":
+                    raise ValueError(
+                        f"underlying {underlying!r} spans currencies "
+                        f"{sorted(currencies)}; local-currency reports need a "
+                        f"single currency -- use currency='base'"
+                    )
+                if is_secondary_local_pass and (
+                    spans_currencies
+                    or group[0]["currency"] == summary._base_currency
                 ):
                     continue
 
-                sub_trades = [
-                    t for t in trades
-                    if any(d["trade_id"] == t.trade_id for d in ticker_leg_data)
-                ]
-
-                ticker_fx = None
-                if not is_secondary_local_pass and sub_fx is not None:
+                underlying_fx = None
+                if (
+                    not is_secondary_local_pass
+                    and sub_fx is not None
+                    and not spans_currencies
+                ):
                     pair_key = (
-                        f"fx_{ticker_leg_data[0]['currency']}"
-                        f"{summary._base_currency}"
+                        f"fx_{group[0]['currency']}{summary._base_currency}"
                     )
                     if pair_key in sub_fx:
-                        ticker_fx = {pair_key: sub_fx[pair_key]}
+                        underlying_fx = {pair_key: sub_fx[pair_key]}
+
+                sub_trades = [
+                    t for t in trades
+                    if any(d["trade_id"] == t.trade_id for d in group)
+                ]
 
                 sub_results: dict[str, pd.DataFrame] = {}
 
@@ -72,8 +87,8 @@ class ByUnderlyingReport(BaseReport):
                     sub_report = report_cls()
                     sub_results.update(
                         sub_report.build(
-                            summary, sub_trades, ticker_leg_data,
-                            sub_cfg, name, ticker_fx,
+                            summary, sub_trades, group,
+                            sub_cfg, name, underlying_fx,
                         )
                     )
 
@@ -91,9 +106,9 @@ class ByUnderlyingReport(BaseReport):
                         _build_sub_report(sub_name, sub_cfg)
 
                 for sub_name, sub_df in sub_results.items():
-                    key = f"{ticker}_{sub_name}"
+                    key = f"{underlying}_{sub_name}"
                     if is_secondary_local_pass:
-                        key = f"{ticker}_{sub_name}_local"
+                        key = f"{underlying}_{sub_name}_local"
                     results[key] = sub_df
 
         return results

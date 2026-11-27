@@ -1,0 +1,5 @@
+class_ticker,underlying,asset_class,instrument,currency,multiplier,tradable_calendar
+SPY,SPY,equity,spot,USD,1.0,US
+QQQ,QQQ,equity,spot,USD,1.0,US
+2800.HK,2800.HK,equity,spot,HKD,1.0,HK
+SXRT.DE,SXRT.DE,equity,spot,EUR,1.0,DE

@@ -45,21 +45,12 @@ def main():
     backend = CsvBackend(base_dir="market_data")
     data_feed = DataFeed(backend)
 
-    # 2. Typed provider + pricer.  The ticker -> calendar-code mapping is
-    #    injected into the pricer so it stamps Contract.trading_calendar_code
-    #    during resolve_instrument, passed to the config so the daily DataView
-    #    scopes per-instrument last-valid-day resolution, and passed to the
-    #    signal so it can gate emission on the market being open.
-    ticker_to_calendar_code = {
-        "SPY": "US",
-        "QQQ": "US",
-        "2800.HK": "HK",
-        "SXRT.DE": "DE",
-    }
+    # 2. Typed provider + pricer.  The pricer does no calendar work: calendars
+    #    are reference data (market_data/instruments.csv and series_meta.csv),
+    #    applied by the DataFeed's masked series and the signal's tradability
+    #    gate.
     provider = EquityPriceProvider(data_feed)
-    equity_pricer = EquityPricer(
-        provider, ticker_to_calendar_code=ticker_to_calendar_code
-    )
+    equity_pricer = EquityPricer(provider)
 
     # 3. Calendar: SPY/QQQ are US, 2800.HK is HK, SXRT.DE is DE.  The
     # simulation calendar is the *union* of these three markets, so a day
@@ -72,15 +63,12 @@ def main():
     # 4. Signal
     tickers = ["SPY", "QQQ", "2800.HK", "SXRT.DE"]
     notional = 100_000
-    ticker_currency = {"2800.HK": "HKD", "SXRT.DE": "EUR"}
     signal = SMACrossoverSignal(
         short_window=20,
         long_window=50,
         tickers=tickers,
         notional=notional,
-        ticker_currency=ticker_currency,
         calendar_provider=calendar_provider,
-        ticker_to_calendar_code=ticker_to_calendar_code,
     )
 
     # 5. Backtester config
@@ -89,7 +77,7 @@ def main():
         start_date="2000-01-01",
         end_date="2025-12-31",
         asset_class_configs={
-            "equity": AssetClassConfig(
+            ("equity", "spot"): AssetClassConfig(
                 pricer=equity_pricer,
                 risk_measures=[],
                 record_pricing_inputs=False,
@@ -97,11 +85,6 @@ def main():
         },
         calendar_provider=calendar_provider,
         simulation_calendar_codes=["US", "HK", "DE"],
-        # The same codes scope each instrument's last-valid-day / as_of
-        # resolution inside the daily DataView and gate signal emission.  They
-        # never filter price-series rows, so every SMA sees exactly the data it
-        # saw before the action-group interface landed.
-        ticker_to_calendar_code=ticker_to_calendar_code,
         data_feed=data_feed,
     )
 
@@ -115,7 +98,9 @@ def main():
         print("No trades were generated. Exiting.")
         return
 
-    cost_model = CostModel(calculators={"equity": EquityCostCalculator(bps=2.0)})
+    cost_model = CostModel(
+        calculators={("equity", "spot"): EquityCostCalculator(bps=2.0)}
+    )
 
     spec = {
         "reports": {
@@ -148,7 +133,9 @@ def main():
         trading_days=list(result.trading_days),
         base_currency="USD",
         fx_provider=fx_provider,
-        capital=capital
+        capital=capital,
+        execution_log=result.execution_log,
+        order_mapping=result.order_mapping,
     )
 
     if results is not None:

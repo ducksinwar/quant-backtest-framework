@@ -2,7 +2,10 @@
 
 A :class:`DataView` is built once per loop day for the day ``T`` with
 ``cutoff = T - 1`` (the calendar day before ``T``), and is the only data handle
-a signal receives.  Two rules make the no-look-ahead convention structural:
+a signal receives.  Its job is narrow: enforce the no-look-ahead cutoff and
+resolve dates.  Calendar truth belongs to the ``DataFeed``, which masks
+holidays and reindexes each series to its calendar-valid days; the view
+performs no calendar math.
 
 * ``get_price`` **raises** when asked for an ``as_of`` after the cutoff.  The
   loop day's own close is not observable through the view.
@@ -10,45 +13,40 @@ a signal receives.  Two rules make the no-look-ahead convention structural:
   clamped: a strategy's pre-backtest lookback must keep working, and a ``start``
   before the instrument's first data point simply returns the shorter available
   series (the ``Series.loc[start:end]`` behaviour -- no raise).
-* :meth:`DataView.reference_price` is the sizing read -- the last observable
-  close at or before the cutoff, **bounded by ``max_staleness_days``**.  It
-  never reads the loop day's own data.  A gap longer than the bound resolves
-  to ``None``, which the caller's price guard handles.
+* :meth:`DataView.reference_price` is the sizing read -- the most recent
+  actual observation at or before the cutoff.  The feed resolves it with the
+  same calendar masking as ``get_series`` but as a backward walk over the raw
+  rows (``DataFeed.get_latest_observation``), so no dense series is generated.
+  It never reads the loop day's own data; there is no staleness bound.  A
+  market closed for a week sizes on its first re-open day instead of silently
+  skipping, and :meth:`reference_price_date` makes the observation date
+  visible.
 
 Terminology: **T-1** means the *calendar day before T* -- the cutoff, a
-structural bound -- and is not the same thing as an instrument's **previous
-observable day** (:meth:`DataView.last_valid_day`), which can be several
-calendar days earlier when the market was closed.
+structural bound.
 
-Per-instrument calendar scoping
--------------------------------
-``ticker_to_calendar_code`` (``BacktestConfig``) maps a ticker to its holiday
-calendar code.  Scoping applies **only to ``as_of`` / last-valid-day
-resolution**: for a mapped ticker, ``last_valid_day`` is the last day the
-instrument's calendar considers valid before the loop day, and an explicit
-``as_of`` on a calendar-invalid day resolves to ``None`` (no observation).
-An unmapped ticker gets no calendar scoping at all -- data presence only.
-
-``get_price`` and ``last_valid_day`` keep their pre-staleness semantics: a
-mapped ticker's ``as_of=None`` read resolves to its last calendar-valid day and
-does **not** bridge a data gap at that day.  ``reference_price`` -- the sizing
-read, not a general price read -- is the only place a gap is bridged: when the
-resolved day has no data row it scans back for the last data row at or before
-the cutoff regardless of calendar, so mapped and unmapped tickers size
-identically across a gap.  The staleness bound is then applied to that day.
-
-``get_series`` deliberately does **not** consult the calendar.  Clamping a
-series to ``prev_valid_day`` would drop rows the data path keeps: in the
-committed ``market_data/`` fixtures there are days (e.g. 2800.HK 2013-08-14,
-SXRT.DE 2015-12-25) where a price row exists on a day the holiday file lists as
-a holiday, and dropping such a row shifts the moving averages -- and therefore
-the emitted signals.  Series rows are end-clamped to the cutoff and nothing
-else.
+Calendar masking
+----------------
+The feed returns a **calendar-authoritative** series from ``get_series``: dense
+on calendar-valid days with ``NaN`` where no observation exists, and no row on a
+calendar-invalid day.  An explicit ``as_of`` on a calendar-invalid day has no
+observation because the feed returns ``None`` for it.  ``get_price(as_of=None)``
+resolves through :meth:`DataView._latest_observation`, i.e. to the most recent
+**actual observation** at or before the cutoff (a trailing ``NaN`` is skipped)
+via the feed's raw-row point lookup, which applies the same masking without
+building the dense series; strict lookups require an explicit ``as_of``.
 """
 
 from __future__ import annotations
 
 import datetime
+
+
+def _iso_day(value: str) -> str:
+    """Normalize a date-like string to ``YYYY-MM-DD`` (single parse, explicit
+    truncation of any time component).  Accepts ISO-like input: ``"2024-01-04"``,
+    ``"2024-01-04 23:00:00"``, timezone-suffixed timestamps."""
+    return datetime.date.fromisoformat(str(value)[:10]).isoformat()
 
 
 class DataViewCutoffError(ValueError):
@@ -64,10 +62,7 @@ class DataView:
         *,
         date: str,
         cutoff: str,
-        calendar=None,
         dataset: str = "eod_prices",
-        ticker_to_calendar_code: dict[str, str] | None = None,
-        max_staleness_days: int = 7,
     ):
         if not isinstance(date, str) or not date:
             raise ValueError("DataView.date must be a non-empty ISO date string")
@@ -83,15 +78,7 @@ class DataView:
         self._feed = data_feed
         self._date = date
         self._cutoff = cutoff
-        self._calendar = calendar
         self._dataset = dataset
-        self._ticker_to_calendar_code = dict(ticker_to_calendar_code or {})
-        if max_staleness_days < 0:
-            raise ValueError(
-                f"DataView.max_staleness_days must be >= 0, got "
-                f"{max_staleness_days!r}"
-            )
-        self._max_staleness_days = max_staleness_days
 
     # --- identity -------------------------------------------------------
 
@@ -109,10 +96,6 @@ class DataView:
     def dataset(self) -> str:
         return self._dataset
 
-    def calendar_code_for(self, ticker: str) -> str | None:
-        """The ticker's calendar code, or ``None`` when unmapped."""
-        return self._ticker_to_calendar_code.get(ticker)
-
     # --- data access ----------------------------------------------------
 
     def _require_feed(self):
@@ -122,37 +105,20 @@ class DataView:
                 "None); market data is not available to this signal"
             )
 
-    def last_valid_day(self, ticker: str) -> str | None:
-        """Last date at which *ticker* may be observed through this view.
-
-        Mapped tickers resolve through ``CalendarProvider.prev_valid_day`` (the
-        last calendar-valid day strictly before the loop day), clamped to the
-        cutoff; unmapped tickers fall back to data presence -- the last row at
-        or before the cutoff.
-        """
-        self._require_feed()
-        code = self.calendar_code_for(ticker)
-        if code is not None and self._calendar is not None:
-            return min(self._calendar.prev_valid_day(code, self._date), self._cutoff)
-
-        series = self._feed.get_series(self._dataset, None, self._cutoff, ticker)
-        if series is None or len(series) == 0:
-            return None
-        return str(series.index[-1])
-
     def get_price(self, ticker: str, as_of: str | None = None) -> float | None:
-        """One price observation, ``as_of=None`` meaning the last valid day.
+        """One price observation, ``as_of=None`` meaning the most recent actual
+        observation at or before the cutoff.
 
         Raises :class:`DataViewCutoffError` when ``as_of`` is after the cutoff.
-        For a mapped ticker an ``as_of`` on a calendar-invalid day has no
-        observation and returns ``None``.
+        The feed returns ``None`` for a calendar-invalid day.
         """
         self._require_feed()
         if as_of is None:
-            as_of = self.last_valid_day(ticker)
+            _, as_of = self._latest_observation(ticker)
             if as_of is None:
                 return None
-        as_of = str(as_of)
+
+        as_of = _iso_day(as_of)
         if as_of > self._cutoff:
             raise DataViewCutoffError(
                 f"get_price({ticker!r}, {as_of!r}) is beyond the data view "
@@ -160,10 +126,7 @@ class DataView:
                 f"visible to a signal"
             )
 
-        code = self.calendar_code_for(ticker)
-        if code is not None and self._calendar is not None:
-            if not self._calendar.is_valid_day(code, as_of):
-                return None
+        # No calendar check needed. The feed returns None for holidays.
         return self._feed.get_value(self._dataset, as_of, ticker)
 
     def get_series(
@@ -171,64 +134,47 @@ class DataView:
     ):
         """The instrument's series, end-clamped to the cutoff.
 
-        ``start`` is passed through untouched (a pre-backtest lookback is the
-        caller's business) and rows are never filtered by calendar -- only the
-        end of the window is clamped.  A window that starts before the
-        instrument's first data point returns the shorter available series, and
-        a window entirely beyond the cutoff is simply empty.
+        ``start`` / ``end`` are normalized to ``YYYY-MM-DD`` on entry (a time
+        component is truncated); ``start`` is never clamped (a pre-backtest
+        lookback is the caller's business) and only the end of the window is
+        clamped.  The result is dense on calendar-valid days, ``NaN`` where no
+        observation exists; a window that starts before the instrument's first
+        data point therefore carries leading ``NaN`` rows (``dropna()`` yields
+        the available part), and a window entirely beyond the cutoff is empty.
         """
         self._require_feed()
-        clamped_end = self._cutoff if end is None else min(str(end), self._cutoff)
+        if start is not None:
+            start = _iso_day(start)
+        clamped_end = (
+            self._cutoff if end is None else min(_iso_day(end), self._cutoff)
+        )
         return self._feed.get_series(
             self._dataset, start, clamped_end, ticker
+        )
+
+    def _latest_observation(self, ticker: str):
+        """``(value, date)`` of the most recent actual observation <= cutoff.
+
+        Delegates to the feed's point lookup: the sizing path needs one
+        observation, not the dense history ``get_series`` would build.
+        """
+        self._require_feed()
+        return self._feed.get_latest_observation(
+            self._dataset, self._cutoff, ticker
         )
 
     def reference_price(self, ticker: str) -> float | None:
         """The **T-1 reference close** used for sizing.
 
-        The last observable close at or before the construction-validated
-        cutoff, **bounded by** ``max_staleness_days`` (default 7): a gap beyond
-        the bound resolves to ``None`` and the caller's price guard handles it.
-
-        Resolution starts from :meth:`last_valid_day` (calendar-valid for a
-        mapped ticker, data-presence otherwise).  If that day has no data row --
-        the mapped-ticker gap case -- resolution falls back to the last data row
-        at or before the cutoff **regardless of calendar**, so mapped and
-        unmapped tickers size identically across a gap.  The staleness bound is
-        applied to whatever day the scan lands on.
-
-        Two guarantees are structural, not conventional:
-
-        * The loop day's own close is unreachable: construction rejects a
-          ``cutoff`` on or after ``date``, and resolution never scans beyond the
-          cutoff, so ``reference_price`` cannot return T's row even when one
-          exists in the feed.
-        * ``None`` has exactly two causes: there is no observation at or before
-          the cutoff, or the last observation is more than
-          ``max_staleness_days`` before it.
+        The most recent actual observation at or before the cutoff, resolved by
+        ``DataFeed.get_latest_observation`` with the same calendar masking as
+        the series contract (a backward walk over the raw rows).  The loop
+        day's own close is unreachable by construction (the lookup is anchored
+        to the cutoff).  ``None`` means there is no observation at or before the
+        cutoff; it is never caused by a staleness bound (there is none).
         """
-        day = self.last_valid_day(ticker)
-        if day is None:
-            return None
-        value = self._feed.get_value(self._dataset, day, ticker)
-        if value is None:
-            day = self._last_data_day_at_or_before_cutoff(ticker)
-            if day is None:
-                return None
-            value = self._feed.get_value(self._dataset, day, ticker)
-        staleness = (
-            datetime.date.fromisoformat(str(self._cutoff)[:10])
-            - datetime.date.fromisoformat(str(day)[:10])
-        ).days
-        if staleness > self._max_staleness_days:
-            return None
-        return value
+        return self._latest_observation(ticker)[0]
 
-    def _last_data_day_at_or_before_cutoff(self, ticker: str) -> str | None:
-        """The last data row at or before the cutoff, ignoring the calendar."""
-        series = self._feed.get_series(
-            self._dataset, None, self._cutoff, ticker
-        )
-        if series is None or len(series) == 0:
-            return None
-        return str(series.index[-1])
+    def reference_price_date(self, ticker: str) -> str | None:
+        """The observation date :meth:`reference_price` used, or ``None``."""
+        return self._latest_observation(ticker)[1]

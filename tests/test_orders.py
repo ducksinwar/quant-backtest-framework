@@ -4,6 +4,8 @@ import dataclasses
 
 import pytest
 
+from backtester.identifiers import ClassTicker, Ticker
+from backtester.instruments import Contract
 from backtester.orders import (
     Order,
     OrderGroup,
@@ -13,16 +15,23 @@ from backtester.orders import (
 )
 
 
+def _contract(ticker="SPY"):
+    return Contract(
+        class_ticker=ClassTicker(ticker),
+        ticker=Ticker(ticker),
+        asset_class="equity",
+    )
+
+
 def _leg(**kwargs):
-    kwargs.setdefault("ticker", "SPY")
     kwargs.setdefault("side", OrderSide.BUY)
     kwargs.setdefault("quantity", 100.0)
+    kwargs.setdefault("contract", _contract())
     return OrderLeg(**kwargs)
 
 
 def _order(legs=None, **kwargs):
     return Order(
-        action_id="a1",
         order_id="o1",
         legs=(_leg(),) if legs is None else legs,
         **kwargs,
@@ -41,22 +50,16 @@ class TestOrderSide:
 class TestOrderLeg:
     def test_constructs_with_required_fields(self):
         leg = _leg()
-        assert leg.ticker == "SPY"
+        assert leg.contract.ticker == Ticker("SPY")
         assert leg.side is OrderSide.BUY
         assert leg.quantity == 100.0
-        assert leg.asset_class is None
-        assert leg.tags == ()
-        assert leg.params == ()
 
     def test_side_is_coerced_from_string(self):
         assert _leg(side="SELL").side is OrderSide.SELL
 
-    def test_tags_are_normalised_to_a_tuple(self):
-        assert _leg(tags=["hedge"]).tags == ("hedge",)
-
-    def test_params_are_stored_as_a_tuple(self):
-        leg = _leg(params=[("strike", 5000), ("expiry", "2025-12-19")])
-        assert leg.params == (("strike", 5000), ("expiry", "2025-12-19"))
+    def test_contract_must_be_a_contract(self):
+        with pytest.raises(TypeError, match="Contract"):
+            _leg(contract="SPY")
 
     @pytest.mark.parametrize("quantity", [0, -1.0])
     def test_non_positive_quantity_is_rejected(self, quantity):
@@ -68,12 +71,19 @@ class TestOrderLeg:
         with pytest.raises(dataclasses.FrozenInstanceError):
             leg.quantity = 1.0
 
+    def test_has_no_ticker_or_lineage_fields(self):
+        leg = _leg()
+        assert not hasattr(leg, "ticker")
+        assert not hasattr(leg, "asset_class")
+        assert not hasattr(leg, "tags")
+        assert not hasattr(leg, "params")
+        assert not hasattr(leg, "cost_leg")
+
 
 class TestOrder:
-    def test_constructs_with_legs_and_ids(self):
+    def test_constructs_with_id_and_legs(self):
         leg = _leg()
         order = _order(legs=(leg,))
-        assert order.action_id == "a1"
         assert order.order_id == "o1"
         assert order.legs == (leg,)
 
@@ -81,7 +91,7 @@ class TestOrder:
         with pytest.raises(ValueError, match="at least one leg"):
             _order(legs=())
 
-    @pytest.mark.parametrize("bad", [{"ticker": "SPY"}, "SPY", None])
+    @pytest.mark.parametrize("bad", [{"side": "BUY"}, "SPY", None])
     def test_legs_must_hold_order_legs(self, bad):
         with pytest.raises(TypeError, match="OrderLeg"):
             _order(legs=(bad,))
@@ -91,10 +101,11 @@ class TestOrder:
         with pytest.raises(dataclasses.FrozenInstanceError):
             order.order_id = "o2"
 
-    def test_defaults_to_no_book_target(self):
+    def test_carries_no_lineage_or_book_target(self):
         order = _order()
-        assert order.structure_id is None
-        assert order.trade_id is None
+        assert not hasattr(order, "action_id")
+        assert not hasattr(order, "structure_id")
+        assert not hasattr(order, "trade_id")
 
 
 class TestOrderOutcome:

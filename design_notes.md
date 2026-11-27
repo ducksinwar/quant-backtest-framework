@@ -12,7 +12,7 @@
   - [3.5 CalendarProvider](#35-calendarprovider)
   - [3.6 Pricer](#36-pricer-basepricer--concrete-implementations)
   - [3.7 Signal](#37-signal-abstract-and-example)
-  - [3.8 Order assembly: synthesis chain](#38-order-assembly-synthesis-chain)
+  - [3.8 Order pipeline: synthesis and conversion](#38-order-pipeline-synthesis-and-conversion)
   - [3.9 Backtester](#39-backtester)
   - [3.10 Summary](#310-summary)
   - [3.11 Data Extractor](#311-data-extractor)
@@ -63,6 +63,7 @@ backtester/
             vol_surface_provider.py
             forward_curve_provider.py
             corporate_action_provider.py
+    identifiers.py                      # (* Phase 2 *) ClassTicker / Ticker typed identifiers
     instruments.py                      # (* Phase 2 *) Contract and LegState
     strategy_structure.py               # (* Phase 1 *) StrategyStructure (atomic leg grouping)
     pricers/
@@ -81,10 +82,11 @@ backtester/
     orders.py                           # (* Phase B *) Order schema: Order, OrderLeg, OrderSide, OrderGroup, OrderOutcome
     action_group_log.py                 # (* 5a *) Append-only action-group log
     data_view.py                        # (* 5a *) T-1-clamped view handed to signals
-    position_books.py                   # (* 5a *) Read-only T-1 position book
-    order_assembly.py                   # (* 5a *) Order assembly: synthesis rule chain + order conversion
-    execution.py                        # (* 5b-1 *) Execution seam: ExecutionBackend, SimulatedExecution
-    execution_log.py                    # (* 5b-1 *) Write-once execution log + fill_id
+    position_book.py                    # (* 5a *) T-1 read model: the position book and its snapshot nodes
+    order_conversion.py                 # (* 5a *) Order conversion: one OrderGroup per record, in order
+    synthesis.py                        # (* 5c *) Synthesis stage: additive rules over the day's records
+    execution.py                        # (* 5b-1 *) Execution seam: ExecutionBackend, SimulatedExecution, ExecutionGroupRecord
+    execution_log.py                    # (* 5b-1 *) Append-only execution log (stores the record it is handed)
     summary.py                          # (* Phase 1 *) Summary (thin data coordinator)
     cost_model.py                       # (* Phase 1 *) CostModel (includes EquityCostCalculator)
     metrics_registry.py                 # (* Phase 2 *) Pluggable BaseMetricCalculator registry
@@ -122,51 +124,109 @@ design_notes.md                         # This file
 
 The former `Instrument` class has been split into two types:
 
-**`Contract`** – an immutable (frozen) dataclass capturing the static
-identity of a financial instrument (`ticker`, `asset_class`, `multiplier`,
-`currency`, `params`), plus two **calendar metadata** fields added in Task 5b-2:
-`trading_calendar_code: str | None` and `settlement_calendar_codes: tuple[str, ...]`.
-Unlike the identity fields, the calendar codes are **configuration metadata, not
-instrument identity**: the pricer stamps `trading_calendar_code` from the
-configured ticker → code mapping during `resolve_instrument` (so a mapped
-instrument's `Contract` carries the calendar its order-side validation needs),
-and the codes are deliberately excluded from the pricer's internal cache key
-(§3.6).  `settlement_calendar_codes` is reserved and populated empty until a
-later task needs settlement-day checks.  Pricers accept a `Contract`, never
-mutable position state.  The freeze is shallow; callers must not mutate
-`params`.  The set of infrastructure keys excluded from `params`
-(`_INFRA_KEYS`, now including both calendar fields) lives in
-`BasePricer._build_contract()`.
+**Identifier model (`identifiers.py`).**  Two names, two scopes, two types.
+`ClassTicker` is the **reference-data key** — the tradable product code (`ES`,
+`SPY`, an option root).  `Ticker` is **one instrument's symbol** (`ESZ26`,
+`SPY`).  Both are frozen, orderable dataclasses around a single `value: str`,
+and both define `__str__` to return it; neither is a `str` subclass and neither
+is a `NewType`, so equality with a plain string is deliberately false and one
+cannot be passed where the other is expected.  `instruments.csv` is a **class**
+table — one row per tradable product — which is why the split costs nothing for
+equity spot, where class and instrument coincide: for a future the class key
+stays `ES` while `ticker` carries the contract, with no duplicated multiplier or
+calendar row per expiry.  Until futures resolution lands, a contract code may
+act as its own class key.
 
-**Forward note:** The current `asset_class` field uses compound strings
-(e.g. `"equity_option"`) that encode both the broad asset class and the
-instrument type.  A future task will decompose this into two fields —
-`asset_class` (broad: `"equity"`, `"rate"`, `"fx"`) and `instrument_type`
-(specific: `"option"`, `"future"`, `"swap"`) — to enable cross-instrument
-risk aggregation in the summary layer.
+**`Contract`** – an immutable (frozen, keyword-only) dataclass capturing the
+**resolved identity** of a financial instrument: `class_ticker` (the
+reference-data key, a `ClassTicker`), `ticker` (the instrument, a `Ticker`),
+`asset_class` (broad: `equity`, `fx`, `rates`), `underlying`, `instrument`
+(specific: `spot`, `future`, `option`, `forward`, `swap`), `multiplier`,
+`currency`, and `params` (resolved terms such as `maturity`).  **Reference data
+is authoritative for `asset_class`, `instrument`, `underlying`, `currency` and
+`multiplier`:** the converter stamps `Contract` identity from the instrument
+reference row (`instruments.csv`, §8.1) at resolve time, and `underlying`
+self-heals to `ticker.value` in `__post_init__` when the row supplies none.
+Calendar codes are **not** `Contract` fields: the order-side validation that
+once consumed them was removed in Phase C, and calendars are reference data
+rather than per-run configuration (§3.5).
+
+Resolved T-live terms (e.g. a future FX/OTC option's `strike`) will be written
+into `Contract.params` by `pricer.complete_contract`; they are not separate
+base fields, so they remain inside the pricer cache key.
+
+**Intent vs resolved identity.**  `ContractSpec` (§3.8) is a **distinct type**
+that carries human intent — `tenor`, `delta`, `option_type`, ticker, and the
+advisory identity hints `underlying` / `asset_class` / `instrument` /
+`multiplier` / `currency`.  `Contract` carries **resolved identity only** and
+never carries `tenor`/`delta`/`option_type`.  The spec's identity hints are
+kept on the schema to record caller intent; the framework **ignores** them and
+uses reference data, so a hint that disagrees with the reference row does not
+change the resolved contract.  Intent is retrievable from the action log; the
+contract is a clean identity (conceptually hashable — `params` is still a plain
+`dict`, so `Contract` is not literally hashable today; converting `params` to an
+immutable mapping is a follow-up if hashing is needed).
+
+**Ticker selection is upstream.**  `ticker` is the exchange symbol; selection /
+root resolution happens upstream (in synthesis or in the signal), while
+conversion resolves a **named** ticker into a `Contract`.  If root resolution is
+ever moved to conversion, it must be accompanied by an explicit `as_of` vintage.
+
+**Two states, one type.**  A `Contract` is either **partially resolved** —
+produced at conversion from a `ContractSpec`, every T-1-resolvable field set
+(ticker, asset_class, multiplier, currency, `maturity` via the calendar) and
+T-live fields `None` — or **completed** — produced at execution by
+`complete_contract`, which returns a new frozen instance
+(`dataclasses.replace`) for pricers that declare T-live fields.  The partial is
+superseded, never mutated.  Instruments with no T-live fields (equity, futures,
+FX forwards) are complete after conversion and completion is a no-op.  Which
+terms are T-live is a per-pricer policy; a T-live resolved term (e.g. `strike`)
+is written into `Contract.params`, never into a separate base field.
+
+Pricers accept a `Contract`, never mutable position state.  The freeze is
+shallow; callers must not mutate `params`.  The set of infrastructure keys
+excluded from `params` (`_INFRA_KEYS`) lives in `BasePricer._build_contract()`;
+it holds only plumbing keys (`class_ticker`, `ticker`, `size`, `multiplier`,
+`currency`, `asset_class`, `underlying`, `instrument`, `structure_id`,
+`leg_id`) after the cost/execution restructure, the identity split and the
+calendar-field removal.
+
+**Reference lookup is a class lookup.**  `instruments.csv` is keyed by
+`class_ticker`, so an instrument with no listed symbol is looked up like any
+other product — the class row carries the multiplier, currency and tradable
+calendar regardless.  What remains deferred is **instance identity for
+tickerless contracts**: two OTC contracts in one class are indistinguishable
+by any field the framework holds today, and the five commit guards pass
+without verifying them.  Add instance identity when the first OTC instrument
+lands.
 
 **`LegState`** – a mutable dataclass holding all position-level data for
 a single leg (`contract`, `leg_id`, `current_price`, `current_size`,
-`entry_price`, `daily_total_pnl`, `valuation_data`, `pricing_inputs`,
-`cost_leg`, `tags`).  The backtester constructs and
-mutates `LegState` directly.
+`entry_price`, `daily_total_pnl`, `risk_measures`, `pricing_inputs`,
+`tags`).  The backtester constructs and mutates `LegState` directly.  There is
+no `cost_leg` flag: costs are derived from the execution log (§3.13), not from
+a per-leg marker.
 
 The fields below describe the position-level data now held by `LegState`:
   - `contract: Contract` – reference to the immutable instrument identity.
   - `leg_id: str` – a globally unique identifier for this leg instance, assigned
     by the backtester at creation. Used to match cost series and risk data across
     different parts of the system (e.g., `CostModel` output to `Summary`).
-  - `current_price: float` – the most recent valid mark‑to‑market price.
+  - `current_price: float` – the leg’s last mark.  Written by the daily P&L
+    step; a new leg is initialised to its fill price at creation, together with
+    a 0.0 entry-day P&L, because commit never re-prices.  It is never rewritten
+    when deltas are applied to an existing leg.
   - `current_size: float` – the number of units currently open.
   - `entry_price: float` – the weighted‑average entry price of the open position.
   - `daily_total_pnl: list[float]` – daily total P&L changes, appended by the
     backtester.
-  - `valuation_data: dict[str, list[float]]` – per‑measure time series for
-    P&L decomposition and risk attribution.
+  - `risk_measures: dict[str, list[float]]` – per‑measure time series of
+    position‑level exposure in the leg’s local currency, per unit of each
+    measure’s own driver (delta per unit of spot, vega per vol point);
+    additive across a structure’s legs.
   - `pricing_inputs: dict[str, list[float]]` – per‑key time series of raw
     market data used to value this leg (populated when `record_pricing_inputs`
     is enabled).
-  - `cost_leg: bool` – whether this leg bears transaction costs.
   - `tags: list[str] | None` — optional operational labels assigned by the
     strategy (e.g. strategy name, asset sub‑class).  Tags are not part of
     instrument identity; they belong on the mutable `LegState`, not on the
@@ -198,12 +258,12 @@ The fields below describe the position-level data now held by `LegState`:
       The pricer internally accounts for the notional currency and applies the appropriate pricing formula; the backtester never needs to know whether the notional is in JPY, USD, or another currency.
   - `entry_price: float` – the weighted‑average entry price (or rate) of the open position. Updated by the backtester on partial adds (via weighted average); unaffected by partial unwinds.
 
-  No cumulative realized/unrealized P&L is stored on the LegState. All derived P&L metrics (total gross, realized, unrealized) are computed on‑the‑fly by consumers (Summary, PortfolioState snapshot builder, DataExtractor) directly from the raw daily P&L series, `current_price`, `current_size`, and `entry_price`.
+  No cumulative realized/unrealized P&L is stored on the LegState. All derived P&L metrics (total gross, realized, unrealized) are computed on‑the‑fly by consumers (Summary, PositionBook snapshot builder, DataExtractor) directly from the raw daily P&L series, `current_price`, `current_size`, and `entry_price`.
 
-- **Valuation data storage (for P&L decomposition, populated by the backtester):**
-  - For asset classes that support P&L decomposition, the backtester stores all requested valuation‑data measures as per‑measure time series on the LegState. These include both **risk measures** (e.g., `delta_ts`, `gamma_ts`, `vega_ts`) and **non‑risk building blocks** needed for decomposition formulas (e.g., `price_T_curve_T‑1_ts` for FX forward MTM/carry, or `implied_vol_ts` for certain options).
-  - Each measure’s time series is stored in a list attribute named after the measure (e.g., `leg_state.price_T_curve_T‑1_ts`, `leg_state.delta_ts`).
-  - On a valid trading day, the backtester appends the value returned by `pricer.valuation_data(...)` to each list.
+- **Risk‑measure storage (for P&L decomposition and risk attribution, populated by the backtester):**
+  - For asset classes that declare `risk_measures`, the backtester stores every requested measure as a per‑measure time series on the LegState. Only **additive** quantities belong here (e.g. `delta`, `gamma`, `vega`); the non‑additive building blocks a decomposition also needs — raw observations and counterfactual valuations — are recorded separately on `pricing_inputs` (§3.6).
+  - Each measure’s time series is the entry for that key in `leg_state.risk_measures` (e.g. `leg_state.risk_measures["delta"]`).
+  - On a valid trading day, the backtester appends the value returned by `pricer.risk_measures(...)`, scaled by multiplier and size, to each list.
   - On a day when the pricer returns `None` (data gap), **`NaN` is appended** to each list to keep them aligned with `daily_total_pnl`.
   - When component PnL is computed on the next valid day, the backtester retrieves the most recent **non‑NaN** entry from each relevant list (by scanning backwards). This provides the “T‑1” value for the P&L decomposition, which will be the last valid data before the gap.
 
@@ -219,66 +279,59 @@ The fields below describe the position-level data now held by `LegState`:
   This is populated only when `record_pricing_inputs = True` in the asset class configuration.  
   Example keys: `'implied_vol'`, `'forward_price'`, `'rate'`, `'days_to_maturity'`, `'dividend_yield'`.  
   The data is ignored by the backtester and standard summary; it is retained for post‑mortem analysis, allowing users to drill into the specific market moves that drove P&L.  
-  *(Note: there may be overlap between pricing inputs and valuation data. This is intentional – valuation data feeds the PnL calculator, while pricing inputs provide a complete, human‑readable audit trail. No deduplication is performed.)*
+  *(Note: there may be overlap between pricing inputs and risk measures. This is intentional – risk measures feed the PnL calculator, while pricing inputs provide a complete, human‑readable audit trail. No deduplication is performed.)*
 
 - **Terminology:**
-  - **Pricing inputs** = raw market quotes fed into the pricer (e.g., implied vol, forward price). Stored only when `record_pricing_inputs = True`.
-  - **Valuation data** = computed outputs of the pricer used for P&L decomposition (e.g., greeks, price‑with‑yesterday’s‑curve). Stored whenever decomposition is configured.
+  - **Pricing inputs** = raw market quotes fed into the pricer (e.g., implied vol, forward price), plus any counterfactual valuations a decomposition needs (§3.6). Stored only when `record_pricing_inputs = True`.
+  - **Risk measures** = the pricer’s additive outputs, one per requested measure (e.g., delta, gamma, vega), which the engine scales to position risk. Stored whenever `risk_measures` is configured.
 
 ### 3.2 Strategy Structure (atomic leg grouping)
 
-A `StrategyStructure` groups a set of `LegState` legs that must always be opened, rolled, and unwound together as a single unit.  
-It is the natural entity for cost quotation, execution, and rolling.
+A `StrategyStructure` groups a set of `LegState` legs that must always be opened, scaled, and unwound together as a single unit.  
+It is the natural entity for cost quotation and execution.
 
 - **Atomic design:**  
   - `legs` – a fixed list of `LegState` instances.  
-  - Leg sizes move in lockstep: any size‑changing operation (open, add, unwind, roll) scales all legs proportionally. The relative sizes of the legs are constant throughout the structure’s life.
+  - Leg sizes move in lockstep: `apply_deltas` is the only size-changing operation, and it applies one executed signed delta per leg. Conversion derives those deltas proportionally from the anchor, so the relative sizes of the legs are constant throughout the structure’s life.
   - No separate active/history leg lists – the whole structure is always opened or closed together.
   - Partial unwind is intended solely for risk‑management adjustments (e.g., delta hedging, dynamic hedge rebalancing). Strategy‑driven scaling‑out is always performed by closing whole structures.
+  - **Contract homogeneity:** every leg of a structure shares `underlying`, `asset_class`, `instrument` and `currency`; `multiplier` is deliberately not compared. Enforced at conversion, so a structure is one quotable, one‑currency unit. A covered call or a collar mixes `instrument` (spot + option) and is therefore **two structures**, quoted and costed separately (§3.7.1).
 
-- **FIFO ordering and roll continuity:**  
-  - Each structure stores an `original_entry_date` (or a unique `lot_id`) that identifies the economic lot it belongs to.  
-  - When a structure is first opened (not from a roll), `original_entry_date` is set to the actual trade date.  
-  - When a structure is **rolled**, the new structure inherits the `original_entry_date` of the old structure. This preserves the economic age of the position across contract changes.  
-  - When unwinding using FIFO, the backtester (or signal) sorts active structures by `original_entry_date` and closes the oldest lots first. This ensures that rolled positions retain their correct priority.
+- **Entry date and roll (planned):**  
+  - Each structure records an `entry_date` — the date it first opened, i.e. the start of its `daily_total_pnl`.  
+  - Roll is not a lifecycle method; when it lands (planned), it is a synthesis rule emitting `[UNWIND(old), NEW-extend(new)]` with `intent='roll'` in one ActionGroup — see §3.8.
 
-- **Event log – size changes:**  
-  The structure maintains a chronological list of lifecycle events: `open`, `partial add`, `partial unwind`, `roll`, `full close`.  
-  Each event records the per‑leg size deltas in a `leg_size_changes` dictionary (`leg_id` → float), enabling accurate cost computation for both single‑leg and multi‑leg structures.  
-  - `open` – initial unit sizes for every leg.  
-  - `partial add` – additional units (proportionally distributed).  
-  - `partial unwind` – fraction removed.  
-  - `roll` – units rolled (recorded on the old structure).  
-  - `leg_size_changes` – a dictionary mapping `leg_id` to the per‑leg size delta (`dict[str, float]`), recorded so that cost computation for multi‑leg structures can use each leg's own delta.  
+- **No structure event log (as-built).**  `StrategyStructure` no longer keeps a
+  per-structure `event_log`, a `leg_size_changes` map, or `cost_exposures`.
+  Every lifecycle fact is now recorded once on the **execution log** (§3.13):
+  the executed `Order`, its per-order fills (each carrying the completed
+  `Contract`, the signed size and the price) and the structure it belongs to
+  (via `OrderMapping`).  Cost is computed from that log, so the structure is a
+  pure position holder: sizes, entry prices and `entry_date` only.
 
-  Because every size change is logged, the complete time‑series of leg sizes can be derived by applying these events to the initial leg sizes. No separate daily size array is needed on the LegState.
+- **Lifecycle methods:**
+  - `open(date)` – sets `entry_date` on first open.
+  - `apply_deltas(leg_deltas)` – applies one `(signed_delta, price)` pair
+    per leg, in leg order.  The price is used only to re-weight the entry price
+    on a leg that grows and is ignored on a reduction; a delta that would flip
+    a leg’s sign is rejected.  The structure never reads or writes
+    `current_price` — that is the leg’s mark, written by the daily P&L
+    step and at creation.  The anchor and the proportional rule live in
+    conversion (§3.8), so the structure never reconstructs a position from
+    an action.
 
-- **Event log – cost exposure:**  
-  Each event **may** also record `cost_exposures` — a dictionary mapping `leg_id` to a dictionary of **per‑unit** risk metrics (e.g., `{"leg_abc": {"notional_per_unit": 450.0}}`, `{"leg_xyz": {"vega_per_contract": 0.03}}`).
-  - These per‑unit metrics are combined with the leg's size delta from `event["leg_size_changes"][leg_id]` by the `CostModel` to compute the transacted exposure and the resulting cost.  
-  - They are recorded only for the leg(s) and risk type(s) on which cost is actually quoted. For example, a call ratio spread might only store the vega of the 40‑delta leg, because cost is quoted in terms of that leg’s vega. A straddle, where both legs bear cost, stores entries for both legs.  
-  - An event can be marked as **cost‑free** (e.g., the `open` event of a structure created by a roll); the `CostModel` skips such events entirely.  
-  - The dictionary key itself is the leg’s `leg_id`, so the `CostModel` can attribute the cost directly to that leg’s local P&L.
-
-  For multi‑leg structures, the transacted size of each leg is read directly from `leg_size_changes` in the event log. The `CostModel` multiplies the per‑unit risk metric for each leg by that leg's size delta.
-
-- **Lifecycle methods:**  
-  - `open(date, cost_exposures=None)` – records the opening event with initial unit sizes for all legs and the provided `cost_exposures` (if any).  
-  - `add_size(date, amount, cost_exposures=None)` – records a partial add event. Leg sizes are increased proportionally and the entry price is updated to a weighted average. The `cost_exposures` reflect the pre‑add state (the metrics are per‑unit, so the cost calculator will multiply by the leg's delta from `leg_size_changes` to get the transacted exposure).  
-  - `unwind(date, fraction=1.0, cost_exposures=None)` – records a partial or full unwind event. **The `cost_exposures` must reflect the pre‑unwind state** (computed before leg sizes are reduced).  
-  - `roll(new_structure, date)` – records a single `roll` event (unit size and cost exposure) on the old structure, closes it, and opens the new structure with a cost‑free `open`. The new structure inherits the old structure’s `original_entry_date`. The new structure also inherits the old structure’s tags, unless the `new_structure` dict explicitly provides a `'tags'` key (which then replaces the inherited tags).
-
-- **Cost exposure:**  
-  The `StrategyStructure` is a **pure event recorder** — it performs no cost‑exposure computation of its own. Since Task 5b‑1 the **execution‑side** writer `write_cost_exposures` (`backtester/execution.py`) calls `pricer.compute_cost_exposure()` (see §3.6) for each cost‑bearing leg of a **filled** structure, in the commit phase, and passes the resulting `{leg_id: per_unit_dict}` mapping to the structure’s lifecycle methods. The structure stores this dict directly in the event log entry under the key `"cost_exposures"`.  
-  The set of cost‑bearing legs is determined at order‑execution time by checking each leg’s `cost_leg` flag; the writer uses this flag to know which legs to call `compute_cost_exposure` for.  
-  The `CostModel` only reads the logged `cost_exposures` values from the event log; it has no direct dependency on the pricer.
+- **Cost and tags:**  `StrategyStructure` performs no cost arithmetic and holds
+  no cost marker.  Structure tags are carried on the structure and are the tag
+  the summary dataset uses; leg-level tags (`LegSpec.tags` / `LegState.tags`)
+  are no longer read by the dataset or the order (`OrderLeg` carries no tags).
+  Whether to keep, move, or drop them is deferred to Phase 4.
 
 - **Analytical grouping (optional):**  
   - Underlying / instrument‑based grouping is native: the summary module can inspect the legs to determine the underlying ticker, currency pair, or asset class. No tags are needed for that.  
   - User‑defined tags: Structures can carry an optional list of string tags. Tags are copied from the `TargetStructure` when the structure is created. Tags are completely ignored by the backtester and cost model; they exist solely for the summary module.
 
 - **Phase 1 default and limitations:**  
-  In Phase 1, every `StrategyStructure` contains exactly one `LegState` (an equity leg). This abstraction adds zero overhead but provides the natural upgrade path for multi‑leg, multi‑currency strategies. `open`, `add_size`, and `unwind` (full and partial) are fully implemented; `roll()` is stubbed (raises `NotImplementedError`) and is scheduled for a later phase (see §5).
+  In Phase 1, every `StrategyStructure` contains exactly one `LegState` (an equity leg). This abstraction adds zero overhead but provides the natural upgrade path for multi‑leg, multi‑currency strategies. `open` and `apply_deltas` are fully implemented. Roll is not a lifecycle method — see §3.8.
 
 ### 3.3 Trade
 
@@ -291,7 +344,7 @@ It mirrors the backtester’s two‑list pattern: `active_structures` for curren
   - `tags` – an optional list of user‑defined string tags (e.g., `['EM_Asia', 'carry', 'live']`).  
     Tags are assigned when the trade is created (copied from the `TargetTrade`). They serve two purposes:
     - **Post‑backtest analysis:** The summary module can filter, group, and recombine trades by tag without re‑running the backtest.
-    - **Signal/hedging logic:** Tags are included in the `PortfolioState` snapshot (see Section 3.7), so signals can read them to make state‑dependent decisions (e.g., identifying which structures are hedges vs. alpha legs).
+    - **Signal/hedging logic:** Tags are included in the `PositionBook` snapshot (see Section 3.7), so signals can read them to make state‑dependent decisions (e.g., identifying which structures are hedges vs. alpha legs).
     Tags have no effect on the core backtester loop or the cost model.
   - `entry_date: str` – the date the trade was first opened (its first structure was added).  
     Set once when the trade is created; never changes.
@@ -299,24 +352,18 @@ It mirrors the backtester’s two‑list pattern: `active_structures` for curren
     Set when the trade is removed from `active_trades`; `None` while any structure remains alive.
 
 - **Lifecycle methods:**
-  - `add_structure(structure, date, cost_exposures=None)` – adds a new `StrategyStructure` to the trade. Used both when a trade is first created and later when a signal scales into a position. The structure is appended to `active_structures` and `structure_history`, and the `cost_exposures` (if provided) are forwarded to `structure.open(date, cost_exposures)`.  
-  - `add_to_structure(structure, date, additional_size, cost_exposures=None)` – a thin passthrough that delegates directly to `structure.add_size(date, additional_size, cost_exposures)`. The structure handles all leg-size scaling and entry-price updates internally, recording the event in its log. This method is intended for **risk‑management adjustments** (e.g., increasing a hedge position).  
-  - `unwind_structure(structure, date, fraction=1.0, cost_exposures=None)` – reduces or fully closes a structure.  
-    - If `fraction == 1.0`, the structure is removed from `active_structures` (it stays in `structure_history`). The `cost_exposures` (reflecting the pre‑unwind state) are forwarded to `structure.unwind(date, fraction, cost_exposures)`.  
-    - If `0 < fraction < 1`, the structure remains in `active_structures` with its size reduced proportionally; the unwound portion records a closing cost event.  
-    - **The backtester must compute `cost_exposures` before calling this method**, since leg sizes are reduced inside the call and the pricer needs the pre‑unwind sizes for correct exposure values.  
-    - Partial unwind is intended for **risk‑management adjustments** (e.g., delta hedging, dynamic hedge rebalancing). For ordinary strategy scaling‑out, closing whole structures is preferred.  
-  - `roll_structure(old_structure, new_structure, date, cost_exposures=None)` – simultaneously closes the old structure and opens a new one on the same date. The `cost_exposures` are forwarded to the old structure’s roll event. The new structure’s `open` event is marked **cost‑free**. This avoids double‑counting and reflects that rolling is a distinct transaction from an unwind + new.
+  - `add_structure(structure, date)` – adds a new `StrategyStructure` to the trade. Used both when a trade is first created and later when a signal scales into a position. The structure is appended to `active_structures` and `structure_history`, and `structure.open(date)` is called.
+  - `apply_deltas(structure, date, leg_deltas)` – passes one executed `(signed_delta, price)` pair per leg to `structure.apply_deltas(leg_deltas)`, so each growing leg re-weights its own entry price and the mark is never written.  When every leg reaches zero the structure is removed from `active_structures` (it stays in `structure_history`) and, if it was the trade’s last, `exit_date` is set.  A structure left with one flat leg and one live leg stays active.  Roll is not a `Trade` lifecycle method either; when it lands (planned), it is a synthesis rule emitting `[UNWIND(old), NEW-extend(new)]` with `intent='roll'` in one ActionGroup — see §3.8.
 
 - **Scaling in and out:**
-  - **Scaling in** is achieved by calling `add_structure(...)` multiple times on the same trade, each time adding a new structure. (Partial scaling‑in via `add_to_structure` is reserved for hedge adjustments.)
-  - **Scaling out** is achieved by calling `unwind_structure(...)` on one or more structures. When the scaling‑out amount matches the size of a whole structure, a full unwind is used; otherwise, a partial unwind on the last structure handles the residual.
+  - **Scaling in** is achieved by calling `add_structure(...)` multiple times on the same trade, each time adding a new structure. (A partial add to an existing structure — `apply_deltas` with growing deltas — is reserved for hedge adjustments.)
+  - **Scaling out** is achieved by applying negative deltas to one or more structures. Closing a whole structure in one action is a full-structure UNWIND; a residual is a partial unwind on the last structure.
 
 - **P&L and risk aggregation:**  
-  The authoritative P&L and risk data lives at the leg level. The `Trade` object does not store or compute aggregated values; it only holds the structures and their event logs. The `Summary` and `PortfolioState` consumers work directly from leg‑level data.
+  The authoritative P&L and risk data lives at the leg level. The `Trade` object does not store or compute aggregated values; it only holds the structures. The `Summary` and `PositionBook` consumers work from structure‑level (leg‑summed) data.
 
 - **No cost deduction inside Trade.**  
-  Cost calculation is entirely deferred to the `CostModel`, which consumes the event logs stored on each `StrategyStructure` (see Section 3.13).
+  Cost calculation is entirely deferred to the `CostModel`, which reads the execution log and the `OrderMapping` (see §3.13).  `Trade` carries no execution linkage (`order_id` / `fill_id` / `execution_marker` were removed).
 
 **Phase 1 simplification:**  
 In Phase 1, every trade contains exactly one `StrategyStructure` with a single equity instrument leg. All structure‑management methods work identically, making the upgrade to multi‑structure, multi‑leg trades purely additive.
@@ -333,29 +380,26 @@ The framework uses a **DataFeed** class from Phase 1 – a single, concrete clas
   - These caches are shared across all folds during walk‑forward validation, so that expensive operations like surface construction and interpolation are performed only once per unique key.
 
 **Missing data handling:**
-- The backend can be configured with a `max_forward_fill_days` parameter (per data type, default 2).  
-  - For gaps ≤ `max_forward_fill_days`, the backend forward‑fills the last available value. This handles weekends, single holidays, and minor data glitches smoothly.  
-  - For gaps > `max_forward_fill_days`, the backend returns `None`.  
+- **Missing data.** `DataFeed` is calendar-clean and the backend is raw: `get_value` returns `None` on a calendar-invalid day (even if raw has a row); `get_series` reindexes to all calendar-valid days in range, `NaN` where no observation. **Every ticker read must have a `series_meta.csv` row;** unmapped tickers raise `FileNotFoundError`. Placeholders: `"all"` (in-code, 24/7 — every calendar day); `WEEKDAY` (file-backed, Mon-Fri, no holidays). Forward-bridging a genuine data gap lives only in `DataView.reference_price` (see §3.7) — the one place a stale observation is legitimate.
 - The pricer then returns `None` for any instrument that depends on a missing input, and the backtester records `NaN` in the leg’s P&L for that day (without updating `current_price`).
 
 **Data‑source selection (external to backtester):**
 - The choice of data source (Bloomberg vs Refinitiv, CSV vs SQL) is made when the typed data providers are instantiated and passed to the pricer. The backtester has no knowledge of which source is being used; it only interacts with the pricer interface.
 - To run a robustness check with alternative data, you simply create new provider instances (e.g., a `VolSurfaceProvider` pointed at Refinitiv instead of Bloomberg), build a new pricer map, and re‑run the backtester with that configuration. No backtester code or configuration fields need to change.
 
-**Holiday masking (optional):**  
-- For OTC instruments where data may exist on local holidays but liquidity is questionable, the `DataFeed` can be configured with an optional holiday calendar (per instrument or per asset class).  
-- When a calendar is provided, the `DataFeed` treats any date listed as a holiday as having no valid data, even if raw data exists in the database. This ensures that pricing and P&L are only computed on days with genuine market liquidity.  
-- The masking is applied before the forward‑fill logic: a holiday is not a “gap” to be filled; it is simply excluded from the valid date series entirely.  
-- In Phase 1 (CSV only), this feature is not used. It will be implemented as part of the SQL data pipeline (Phase 2), where a `holiday_calendar` table or configuration can be added.
+**Holiday masking:**  
+- **Backend is raw; `DataFeed` is calendar-clean.** The backend (`get_raw_series`) returns every stored row verbatim; `DataFeed` masks each series against its **data calendar** (`series_meta.csv`): a date the calendar calls invalid is treated as having no data, even if the raw CSV holds a row. Pricing and P&L are therefore computed only on calendar-valid days.
+- Masking is structural in the `DataFeed`, not an optional per-feed mode: its `get_value` returns `None` on a calendar-invalid day and its `get_series` excludes such rows. Keeping this orchestration in the feed means a future `SqlBackend` supplies raw rows only and cannot fork the calendar semantics (§8.1). `DataView` performs no calendar math; it reads the feed's already-masked series and enforces only the T-1 cutoff.
+- A calendar-valid day with no observation is **not** forward-filled by the feed; `get_series` carries it as `NaN` in a dense index. Only `DataView.reference_price` (§3.7) bridges a genuine gap for sizing.
 
 **Initialization sequence (summary):**
 1. Create the `DataFeed` with a `CsvBackend` (later, an `SqlBackend`).
 2. Create typed data providers (`EquityPriceProvider`, `VolSurfaceProvider`, `RateCurveProvider`, etc.), passing them the `DataFeed`.
-3. Create pricers (`EquityPricer`, `EquityOptionPricer`, etc.), passing each the typed providers it requires and — for calendar-aware contracts — the `ticker_to_calendar_code` mapping, so `resolve_instrument` stamps `Contract.trading_calendar_code` (Task 5b-2).
+3. Create pricers (`EquityPricer`, `EquityOptionPricer`, etc.), passing each only the typed providers it requires.  Pricers perform no calendar work and take no calendar argument.
 4. Create the signal (Task 5a).  A signal carries no `strategy_id` — a run has one signal, so identity is the instance; strategy tagging lives at the §10 ingestion boundary (see the §10 reconciliation note).  The signal no longer receives the `DataFeed`; it reads market data only through the T-1-clamped `DataView` the loop builds.
 5. Create the `CalendarProvider`, passing it the `DataFeed` — holidays are served through the backend contract exactly like prices, so the provider is constructed like every other typed provider (§3.5).
 6. Assemble the `asset_class_configs` dictionary, where each entry’s `AssetClassConfig` bundles the `pricer`, `risk_measures`, `pnl_calculator`, and `record_pricing_inputs`.
-7. Create the `Backtester` with the config — the signal, `asset_class_configs`, the required `calendar_provider` (no default, so omitting it raises `TypeError`), `simulation_calendar_codes`, and the optional `ticker_to_calendar_code` seam (shared by the `DataView`, the pricer and the signal's tradability gate).
+7. Create the `Backtester` with the config — the signal, `asset_class_configs` (keyed by `(asset_class, instrument)`), the required `calendar_provider` (no default, so omitting it raises `TypeError`), `simulation_calendar_codes`, and the optional `data_feed` the `DataView` and the order-side reference lookup read from.
 8. After the backtest, create a `Summary` instance with the desired `SummarySpec` and call `summary.generate(trade_history, cost_model, ...)` to produce the requested reports.
 All objects are created once and reused across the entire backtest and any validation folds.
 
@@ -371,35 +415,63 @@ See Section 8 for the full evolution plan, including SQL migration, typed prov
 
 ### 3.5 CalendarProvider
 
-The CalendarProvider is a shared service that provides trading‑day calendars to the backtester, the `DataView` and signals (§3.7), and pricers. It is **I/O‑free**: it holds no directory, no file handles and no cache. Holiday *data* is served by the data layer through the `DataFeed` contract (`get_holiday_dates`, §3.4); calendar *semantics* — the business‑day base, union/intersection arithmetic, `"all"` handling — live here. That split is what reconciles the earlier statement that calendars are a cross‑cutting concern rather than market data: the concern is cross‑cutting, the raw dates are still data and are fetched like any other dataset. Storage of holiday dates lives in the backend per the §3.4 decision, which records why the storage half is unified, the alternatives rejected and the sanctioned future split.
+The CalendarProvider is a shared service that provides trading‑day calendars to the backtester and signals (§3.7), and pricers. It is **I/O‑free**: it holds no directory, no file handles and no cache. Holiday *data* is served by the data layer through the `DataFeed` contract (`get_holiday_dates`, §3.4); calendar *semantics* — the business‑day base, union/intersection arithmetic, `"all"` handling — live here. That split is what reconciles the earlier statement that calendars are a cross‑cutting concern rather than market data: the concern is cross‑cutting, the raw dates are still data and are fetched like any other dataset. Storage of holiday dates lives in the backend per the §3.4 decision, which records why the storage half is unified, the alternatives rejected and the sanctioned future split.
 
 **Holiday calendar model:**
 - Calendars are defined by holiday codes (e.g. Bloomberg‑style `"US"`, `"HK"`).
 - Each instrument may depend on multiple codes: trading calendar, settlement calendar, fixing calendar.
 - A code maps to a `frozenset` of full non‑trading dates served by the backend (`{base_dir}/holidays/{CODE}.csv` in the CSV phase). The provider never reads storage itself.
 
+**Data calendar vs tradable calendar (both are reference data).**  Every price
+series has a **data calendar** and every instrument has a **tradable calendar**;
+both live in reference CSVs, not per‑run configuration.  `series_meta.csv`
+(`ticker,calendar`) supplies the data calendar the **`DataFeed`** uses to mask
+and reindex each series (via `DataFeed.get_series_calendar(ticker)`); `DataView`
+consumes the already-masked result and performs no calendar lookups itself.
+`instruments.csv`
+(`class_ticker,...,tradable_calendar`) is keyed by the **tradable product**, not
+by the instrument: its rows supply the tradable calendar consumed by
+`CalendarProvider.is_instrument_tradable(class_ticker, date)` through
+`DataFeed.get_instrument_metadata(class_ticker)`.  The key is a `ClassTicker` —
+a product root (`ES`), a spot symbol (`SPY`) or an option root; a contract code
+may currently act as its own class key until futures resolution lands.  The
+two may differ: a data‑only series (e.g. VIX) has a data calendar but no
+instrument row, so it is readable but not tradable.
+
 **Default calendar:**
 - If no holiday codes are specified (`None` or `[]`), `trading_days` returns all business days (Monday–Friday). This is an explicit *call‑time declaration* that the run has no holiday calendars — not a fallback mode and not a misconfiguration, so no warning is emitted.
 - A special code `"all"` returns every calendar day.
 
+**Placeholder calendars and the shared primitive.**  `is_valid_calendar_day(date, holidays)` (module‑level in `calendar_provider.py`) is the stateless Mon‑Fri‑minus‑holidays primitive. Both `CalendarProvider.is_valid_day` and `DataFeed.get_value` / `DataFeed.get_series` call it; both short‑circuit `"all"` **before** the helper, so it never sees `"all"`. The calendar kinds are:
+
+| Code | Kind | Semantics | File | Tracked? |
+|---|---|---|---|---|
+| `"all"` (`ALL_CODE`) | In‑code | Every calendar day (24/7) | None; short‑circuit | n/a |
+| `WEEKDAY` | Framework placeholder | Mon‑Fri, no holidays | `market_data/holidays/WEEKDAY.csv` (header only) | **Tracked/committed** — framework placeholder, not collected data |
+| `US`, `HK`, `DE`, … | Collected data | Mon‑Fri minus market holidays | `{CODE}.csv` | Untracked (as today) |
+
+`WEEKDAY` exists so an instrument with no real market calendar (e.g. an FX pair) has an explicit, file‑backed business‑day calendar instead of borrowing a market's holiday list; it is a committed framework placeholder, unlike the untracked collected holiday files. **The backend is raw; `DataFeed` is calendar‑clean** — the backend returns stored rows verbatim and the feed masks and reindexes them against `series_meta.csv`. That retires the earlier "backend is calendar‑aware" reading of §8.1; calendar orchestration lives in one place independent of the storage backend.
+
 **Multi‑asset handling:**
 - Supports **union** (for the simulation loop) and per‑instrument open/closed checks (for signal gating).
 - A signal gates emission per ticker with `BaseSignal.is_tradable` (§3.7): it emits nothing on a day its instrument's market is closed.  A structure is the atomic unit of modification, so no separate order‑side intersection API is needed.
-- An unmapped ticker fails closed when a provider is configured (a configuration error), so a closed-market emission can never reach execution and produce a data warning.
+- A ticker with no instrument reference row fails closed when a provider is configured (`FileNotFoundError`), so a closed‑market emission can never reach execution and produce a data warning.
 - The union calendar used for simulation may therefore introduce days on which a given leg's market is closed. Those days are **not** masked out of the DataFeed; the leg simply has no price, the pricer returns `None`, and the existing missing‑data mechanics append `NaN` while holding `current_price` at its last valid mark (§3.9).
 
 **Core methods:**
 - `trading_days(holiday_codes, start, end) -> list[str]` — the **union** calendar for simulation, inclusive of both `start` and `end`.
 - `is_valid_day(holiday_code, date) -> bool` — single‑code check; used for order‑execution checks.
 - `next_valid_day(holiday_code, date) -> str` — first valid day strictly after `date`; used by pricers (settlement, fixing) and the backtester (futures rolls).
-- `prev_valid_day(holiday_code, date) -> str` — last valid day strictly before `date` (added for the `DataView`, §3.7): the mirror image of `next_valid_day`.
+- `prev_valid_day(holiday_code, date) -> str` — last valid day strictly before `date`: the mirror image of `next_valid_day` (available for consumers that need an explicit calendar walk; `DataView` no longer uses it).
+- `is_instrument_tradable(class_ticker, date) -> bool` — resolves the product's `tradable_calendar` code from `DataFeed.get_instrument_metadata` and delegates to `is_valid_day`.  Used by `BaseSignal.is_tradable` (§3.7).  The provider stays I/O‑free; the feed does the storage.
 
 **Naming split (deliberate):** `trading_days` keeps its name because it produces the *simulation* calendar and matches the pipeline‑wide vocabulary (`BacktestResult.trading_days`, `Summary.generate(trading_days=...)`). The two per‑code primitives are named `is_valid_day` / `next_valid_day` — not `is_trading_day` / `next_trading_day` — because they are calendar‑kind‑agnostic: the same methods will later serve trading, settlement, and fixing calendars unchanged.
 
 **Implemented behaviour (Phase 2):**
 - **Constructor:** `CalendarProvider(data_feed)`. There is no directory parameter and no `None`‑mode: all holiday access goes through the feed, so the provider cannot observe storage and holds no cache. It is a pure function of its arguments plus the feed.
-- **Semantics are call‑time only.** Nothing about the calendar is decided at construction; the codes passed to each call are the single knob. (One declaration point per consumer is preserved: `BacktestConfig.simulation_calendar_codes` for simulation; per‑instrument codes, resolved through `BacktestConfig.ticker_to_calendar_code`, for the `DataView` scoping and the signal's `is_tradable` gate, §3.7.)
-- **CSV schema:** one file per calendar code at `{backend base_dir}/holidays/{CODE}.csv` — a header row `date` and one `YYYY-MM-DD` holiday per row; each row is a full non‑trading day. This convention is owned by `CsvBackend`, mirroring how it owns `<TICKER>_eod.csv`. The `date` column is read **by name**, never by position; dates are normalized with `pd.to_datetime(...)`/`strftime('%Y-%m-%d')` and de‑duplicated into an immutable `frozenset`. Empty date cells are rejected with a `ValueError` rather than becoming inert `NaN` members. Additional columns are warned about once per file per backend instance (attributed to the provider frame, so a consumer sees their own call site) and otherwise ignored (reserved for future half‑day/hours support). Half‑days and point‑in‑time vintages are out of scope for Phase 2.
+- **Semantics are call‑time only.** Nothing about the calendar is decided at construction; the codes passed to each call are the single knob. (One declaration point per consumer is preserved: `BacktestConfig.simulation_calendar_codes` for simulation; the reference‑data tradable calendars for the signal's `is_tradable` gate, §3.7.)
+- **Calendars are facts, not per‑run config.** An instrument's market calendar is reference data that belongs to the instrument, not to a backtest run.  It is served by `series_meta.csv` (data calendar) and `instruments.csv` (tradable calendar) and is not stamped onto `Contract`; there is no per‑run ticker→code map.
+- **CSV schema (holidays):** one file per calendar code at `{backend base_dir}/holidays/{CODE}.csv` — a header row `date` and one `YYYY-MM-DD` holiday per row; each row is a full non‑trading day. This convention is owned by `CsvBackend`, mirroring how it owns `<TICKER>_eod.csv`. The `date` column is read **by name**, never by position; dates are normalized with `pd.to_datetime(...)`/`strftime('%Y-%m-%d')` and de‑duplicated into an immutable `frozenset`. Empty date cells are rejected with a `ValueError` rather than becoming inert `NaN` members. Additional columns are warned about once per file per backend instance (attributed to the provider frame, so a consumer sees their own call site) and otherwise ignored (reserved for future half‑day/hours support). Half‑days and point‑in‑time vintages are out of scope for Phase 2.
 - **Caching:** per code, in the backend, consistent with price‑series caching — and in a **separate cache namespace** from prices. A ticker and a calendar code may share a name (the NYSE ticker `DE` vs the German calendar code), so sharing one dictionary would let one dataset return the other's object; the separation is structural, not conventional.
 - **Unknown or empty codes fail loudly.** A code whose file does not exist raises `FileNotFoundError` naming the code and the expected path, from every entry point. The old business‑days fallback for unknown codes is **removed**: a calendar code is a configuration identifier, and a typo must fail loudly everywhere — otherwise a typo would silently read as "market closed" and suppress emissions.
 - **Ordering semantics (fail‑loud):** `"all"` short‑circuits **before any backend call**; otherwise the code's holiday set is resolved *before* any weekend or membership test. Consequently an unknown or empty code raises on **any** weekday, including Saturday and Sunday — where a weekend short‑circuit would otherwise return `False` and hide the typo. Weekday evaluation and holiday‑set membership come after resolution.
@@ -408,7 +480,11 @@ The CalendarProvider is a shared service that provides trading‑day calendars t
 - **Iteration guard:** `next_valid_day` raises `RuntimeError` if no valid day is found within 1000 days, so a malformed or empty calendar cannot loop forever.
 
 **Signal data scoping:**
-Before requesting price data, the signal's data‑scoping layer — the per-loop-day `DataView` (§3.7) — uses the CalendarProvider to find the last valid trading day for each instrument. This ensures indicators are computed only on actual trading days.  (The 5a rewrite moved this from the old OrderGenerator into the `DataView`.)
+The per-loop-day `DataView` (§3.7) is the signal's only data handle. Its series
+reads are already calendar-clean because the `DataFeed` masks and reindexes
+against each series' data calendar; `DataView` itself does no calendar work — it
+enforces the T-1 cutoff and resolves dates, reading the feed's clean series.
+(The 5a rewrite moved the view from the old OrderGenerator into its current form.)
 
 **Future extensions:**
 - **(a) Calendar kinds.** Trading / settlement / fixing calendars for the same market arrive as additional opaque code strings (e.g. `"US_SETTLE"`). No API change is required.
@@ -422,49 +498,66 @@ Before requesting price data, the signal's data‑scoping layer — the per-loop
 ### 3.6 Pricer (BasePricer + concrete implementations)
 
 - **BasePricer** is an abstract class that defines the core interface:
-  - `price(contract, date) -> float | None` – the mark‑to‑market price of the contract on that date. Returns `None` if a required market data input is missing (beyond the forward‑fill limit).
-  - `valuation_data(contract, date, measures: list[str]) -> dict[str, float] | None` – returns a dictionary of building‑block numbers required for PnL decomposition and risk attribution.  
-    The keys depend on the asset class and the requested measures (e.g., `'T_price_curve_T-1'`, `'delta'`, `'gamma'`, `'vega'`).  
+  - `price(contract, date) -> float | None` – the mark‑to‑market price of the contract on that date. Returns `None` if a required market data input is missing (no observation on that calendar-valid day).
+  - `risk_measures(contract, date, measures: list[str]) -> dict[str, float] | None` – returns one value per requested measure for that contract and date: the **additive** risk exposures the engine records (e.g., `'delta'`, `'gamma'`, `'vega'`).  
+    Only quantities that can be summed across the legs of a structure belong here; anything non‑additive — curve points, forwards, vols, rates — is a pricing input (`pricing_inputs`).  
+    Values are per unit, like `price()`. The engine stores `value × multiplier × current_size`, so a structure-level sum is a position-level sum.  
     When no decomposition is needed, the method returns an empty dict. If the price is `None`, this method also returns `None`.
-  - `resolve_instrument(leg_dict: dict, date: str) -> Contract | None` – takes a leg dictionary from a `TargetTrade` (which may be missing instrument‑specific contract parameters) and returns a fully resolved `Contract`. The pricer constructs the `Contract` from the leg dictionary, filtering out infrastructure keys (e.g., `ticker`, `size`, `multiplier`, `currency`, `asset_class`, `structure_id`, `leg_id`, `cost_leg` — see §3.1) and preserving all instrument‑specific parameters in `Contract.params`. The entry price is **not** part of this method; it is obtained separately via `price()`. Returns `None` if the required market data is unavailable.
+  - `resolve_instrument(leg_dict: dict, trade_date: str) -> Contract | None` – the **conversion side**, anchored to the **trade date (T)**: a relative tenor (`'1M'`) rolls from `trade_date`, so a 1M forward matures one month after the trade date, not after the T‑1 book mark. `trade_date` is a **calendar anchor, not a decision vintage** — conversion may use T for settlement arithmetic but may not read T‑live market data (§7); a pricer that needs T‑1 reference data takes an explicit `as_of` instead. Takes the leg dictionary built from a `ContractSpec` (§3.8: `ticker`, `asset_class`, `multiplier`, `currency`, then the spec's `params` in order) and returns a `Contract` with every resolvable field set. The pricer filters infrastructure keys (e.g., `size`, `structure_id`, `leg_id` — see §3.1) and preserves instrument‑specific parameters in `Contract.params`. The entry price is **not** part of this method; it is obtained separately via `price()`. Returns `None` if the required reference data is unavailable — the converter then fails loudly (a `None` here is a conversion error, not a block).
     - For an equity, `leg_dict` might be `{'ticker': '0700.HK', 'size': 1000}`; the pricer returns a `Contract` with no extra `params` (the ticker is sufficient).
     - For an exchange‑traded option, `leg_dict` already contains `'strike'`, and the pricer validates it and passes it into the `Contract`'s `params`.
-    - For an OTC option, `leg_dict` contains `'delta'` and `'tenor'`; the pricer computes the strike from the vol surface and forward curve, and the returned `Contract`'s `params` contain the original `'delta'` and `'tenor'` alongside the resolved `'strike'`.
-    - For an FX forward, `leg_dict` contains no strike; the pricer fetches the current forward rate and sets `'strike'` in the `Contract`'s `params` to that rate. If the `leg_dict` contains a `'tenor'` instead of an explicit `'maturity'`, the pricer resolves it to an absolute maturity date (see the general tenor resolution rule). When the backtester subsequently calls `pricer.price(contract, date=T)`, the entry price will be **zero** (the instrument is struck at the prevailing market rate, so its MTM value is zero).
+    - For an OTC option, `leg_dict` contains `'delta'` and `'tenor'`; the T‑live strike cannot be known at conversion, so the returned `Contract` is **partial** (`strike is None`, `maturity` resolved from the tenor) and the strike is filled at execution by `complete_contract`.
+    - For an FX forward, no T-live field is declared: conversion resolves `'maturity'` from the tenor and execution `price()` values the struck-at-market forward. `complete_contract` is the no-op default.
     - **General tenor resolution:** For any instrument where a relative tenor is given (e.g., `'1M'`, `'3M'`), the pricer converts it to an absolute maturity date using the appropriate calendar and date‑rolling conventions. This includes options, forwards, swaps, and any other contract that can be specified by tenor. The resolved date is stored as `'maturity'` in the `Contract`'s `params`.
 
-     **Preserving the original trading intent**  
-     When `resolve_instrument` resolves a relative parameter into an absolute one, the pricer must preserve the original value alongside the resolved value. This applies to any parameter that undergoes resolution: a delta hedge specification (e.g., `"delta": 0.25`) that becomes a concrete strike, a relative tenor (e.g., `"tenor": "3M"`) that becomes an absolute maturity date, etc. The original key‑value pair must remain in `Contract.params`, and the resolved value is added under a new key (e.g., `"strike"`, `"maturity"`). This ensures that reports can display both the trader’s intent and the concrete contract details, both of which end up in `Contract.params`.
+     **Intent stays out of `Contract`.**  Original intent (`tenor`, `delta`, `option_type`) lives on the `ContractSpec` in the action log, never on the resolved `Contract` (§3.1).  `resolve_instrument` therefore adds only absolute, resolved terms (`maturity`, and at execution `strike`) to `Contract.params`; it does not copy intent keys forward.
 
-     **Design tension (deferred):** Because `Contract.params` holds original intent (e.g., `tenor`, `delta`) alongside the resolved values, two economically identical instruments can have different `params` and not compare equal. This is harmless for now, but will cause problems in later phases (risk aggregation, multi‑leg netting). The planned Phase 4 resolution is to move the original intent parameters out of `Contract.params` into `LegState.original_intent`, leaving `Contract.params` to hold only absolute, resolved instrument parameters and making `Contract` a pure, hashable instrument identity.
+     **`LegState.original_intent` is not the fix — the log is not persisted.**
+     An earlier requirement asked for `LegState.original_intent` so original
+     intent could leave `Contract.params`.  That requirement is **superseded**:
+     intent already lives on the `ContractSpec` carried by the `Action` and kept
+     in the append-only `ActionGroupLog`, and `OrderMapping` links every order
+     back to its action (§3.8).  The real gap is **reachability after the run**:
+     the log is run-scoped (`Backtester.action_group_log`, reset on every
+     `run()`) and is **not** part of `BacktestResult`, which carries only
+     `trade_history`, `trading_days`, `active_trades`, `last_processed_date`,
+     `execution_log` and `order_mapping`.  A post-run consumer — `Summary`,
+     reporting, the Phase 4 risk bridge — therefore cannot resolve intent from a
+     saved result.  Close it by persisting the log (or an intent projection keyed
+     by `structure_id`) in `BacktestResult`; a duplicate field on `LegState`
+     would reintroduce the very duplication the spec layer removed.
+     One caveat: `BasePricer._build_contract` copies **every** non-infra key into
+     `Contract.params`, so "intent stays out of `Contract`" is a **per-pricer
+     obligation** (declare resolved terms only), not something the base class
+     enforces — an option pricer that passes `tenor` / `delta` straight through
+     leaks intent into the hashable identity.
 
      This single method isolates all instrument‑specific parameter resolution inside the pricer, keeping the backtester completely generic.
-     - **Cost‑leg marking:** For multi‑leg structures where only some legs bear transaction cost (e.g., a swap where only the far leg incurs execution fees), the leg dictionary may carry a boolean field `"cost_leg"`. A value of `true` marks that leg as cost‑bearing; omitted or `false` means the leg is cost‑free. `cost_leg` is an infrastructure key: it is filtered out when the pricer constructs the `Contract` (see §3.1 `_INFRA_KEYS`) and never appears in `Contract.params`. Instead, the backtester reads the flag directly from the leg dictionary and stores it on `LegState.cost_leg`. For single‑leg instruments the field is typically omitted; the backtester defaults to treating the sole leg as the cost leg.
-   - `pricing_inputs(contract, date) -> dict[str, float] | None` – returns the raw market data values that the pricer used to compute the price on that date (e.g., `{'implied_vol': 20.5, 'forward_price': 1.23, 'rate': 0.05}`). This is entirely separate from `valuation_data`. The backtester calls this method only when `record_pricing_inputs = True` in the asset class configuration, and stores the resulting dictionary in `LegState.pricing_inputs`. Returns `None` if the price could not be computed (data missing). This method is optional for pricers that do not support diagnostic recording (e.g., a simple `EquityPricer` may return an empty dict).
-   - `compute_cost_exposure(contract, date: str) -> dict[str, float] | None` – returns a dictionary of **per‑unit** risk metrics that the `CostModel` uses to compute transaction costs.  
-     The key names are asset‑class‑specific (e.g., `"notional_per_unit"`, `"vega_per_contract"`, `"dv01_per_unit"`).  
-     The `CostModel` multiplies each per‑unit value by the leg's size delta in `event["leg_size_changes"]` to obtain the transacted exposure.  
-     When the market price is unavailable, the method returns `None` itself (not a dict containing `None` values).  
-     **No default implementation** — every concrete pricer must implement this method.  
-     **This method is called only at order‑execution time (open, add, unwind, roll)**, never during the daily PnL loop. It uses the event date’s market data and the leg’s pre‑event state (sizes, prices).  
+
+  - `complete_contract(contract, date) -> Contract` – the **execution side** (T-live data). Default on `BasePricer` returns `contract` unchanged. A pricer that declares T-live fields overrides it, detects incompleteness itself (e.g. `if "strike" in contract.params: return contract`), and returns a new frozen `Contract` via `dataclasses.replace`.  The framework never introspects; the pricer owns the predicate.  Equity / futures / FX-forward pricers keep the no-op default.
+   - `pricing_inputs(contract, date) -> dict[str, float] | None` – non-additive pricing quantities for that date: raw observations (implied vol, forwards, rates) **and counterfactual valuations** — a price computed at one vintage from another vintage's curve. Example: `'T_price_curve_T-1'`, the price at the series index evaluated on the curve one observation back — and `'T_price_curve_T-5'` the same index priced five observations back; the key's first time axis is the index, the suffix is the curve's date. Per unit, never summed. `price(d, curve d)` is what `price()` already returns and must not be duplicated here. Called only when `record_pricing_inputs = True`; the result is stored in `LegState.pricing_inputs`. Required whenever a `pnl_calculator` is configured; enforced when §3.12 lands. Returns `None` if the price could not be computed (data missing). This method is optional for pricers that do not support diagnostic recording (e.g., a simple `EquityPricer` may return an empty dict). This is entirely separate from `risk_measures`.
+   - `compute_cost_exposure(contract, date: str) -> dict[str, float] | None` – a **pricer capability** returning per‑unit cost metrics (e.g. `"notional_per_unit"`, `"vega_per_contract"`, `"dv01_per_unit"`).  
+     **The framework no longer calls it and never stores its result** on a log record (the cost/execution restructure removed `write_cost_exposures`).  A cost calculator may call it internally; its use is the cost model's concern, not the framework's.  
+     Returns `None` when the required market data is unavailable.  
      Examples:
-     - `EquityPricer`: `{"notional_per_unit": leg_state.current_price}`
-     - `EquityOptionPricer`: `{"vega_per_contract": total_vega / leg_state.current_size}`
-     - `FXForwardPricer`: `{"dv01_per_unit": computed_dv01 / leg_state.current_size}`
-      - For multi‑leg structures (e.g., a straddle), the execution‑side `write_cost_exposures` writer calls this method once per cost‑bearing leg of a filled structure (Task 5b‑1).
+     - `EquityPricer`: `{"notional_per_unit": price}`
+     - `EquityOptionPricer`: `{"vega_per_contract": total_vega / size}`
 - Concrete pricers (`EquityPricer`, `FXForwardPricer`, `EquityOptionPricer`, etc.) implement these methods using the appropriate typed data providers.
-- A pricer is constructed with the optional `ticker_to_calendar_code` mapping (Task 5b‑2); `resolve_instrument` stamps `Contract.trading_calendar_code` from it.  The pricer stores only the mapping and performs no calendar math — the `CalendarProvider` (§3.5) owns the semantics.
+- A pricer is constructed with the typed providers it requires and performs no calendar math — the `CalendarProvider` (§3.5) owns the semantics.
 
 **Single‑instance & caching:**
 - Pricers are designed to be **instantiated once** and shared across all instruments, trades, and backtest runs. A single `EquityOptionPricer`, for example, will price every option in the portfolio.
-- Each pricer maintains an internal cache to avoid redundant computation. The cache key is the **full instrument identity** — i.e., all the attributes that uniquely define the contract (ticker, asset class, plus the contents of `params`) — combined with the date.
+- Each pricer maintains an internal cache to avoid redundant computation. The cache key is **`(ticker, asset_class, params)`** — the full instrument identity — combined with the date.  `instrument` is **dispatch identity** (it selects the config entry and the cost calculator, §3.9/§3.13) and is omitted from the cache key **only because `ticker` uniquely determines it through reference data**; if that ceases to hold, `instrument` enters the key.
+  T-live resolved terms written into `params` are automatically part of the
+  cache key by virtue of being in `params`; this is why such terms must not be
+  separate `Contract` fields.
   - For a simple equity, the key is essentially `(ticker, date)`.
   - For a specific option (e.g., a 23‑delta HSI call expiring on 2025‑12‑05), the key includes the instrument’s ticker, strike, expiry, and option type from `params`, ensuring that two options with the same ticker but different strikes receive distinct cached entries.
-  - **Calendar codes are deliberately excluded.** `trading_calendar_code` and `settlement_calendar_codes` are configuration metadata stamped in Task 5b‑2, not instrument identity, so they are **not** part of the cache key: adding or changing a ticker's calendar must not invalidate or fork its price cache.  (The `EquityPricer` has no cache today; this rule binds the caching pricers when they arrive.)
+  - **Instrument identity is the key.**  The key is `ticker`, `asset_class`, and the contents of `params` (plus the date); `instrument` is excluded for the reason above.  Calendars are not `Contract` fields, so they are never part of the key.  (The `EquityPricer` has no cache today; this rule binds the caching pricers when they arrive.)
 - On the first call for a given key, the pricer performs all expensive data fetching and model calculations. **Which values are computed and cached depends on the backtest configuration and which methods are called:**  
   - The pricer always computes and caches the base `price`.  
   - Risk measures (greeks) are **only** computed and cached if the asset class's `risk_measures` list in `asset_class_configs` is non‑empty. If no risk decomposition is requested, no greeks are calculated or stored.  
-   - `compute_cost_exposure` reuses the same shared cache. If a greek (e.g., vega) was already computed by `valuation_data` on the same `(contract, date)`, the cost‑exposure call retrieves it instantly at zero extra cost, and vice versa.  
+   - `compute_cost_exposure` reuses the same shared cache. If a greek (e.g., vega) was already computed by `risk_measures` on the same `(contract, date)`, the cost‑exposure call retrieves it instantly at zero extra cost, and vice versa.  
   - This ensures that the cache does not waste memory or CPU on computations that will never be used.
 - If later calls (within the same backtest or validation fold) request additional measures that were not previously cached, the pricer uses the already‑available underlying data (from the instrument and data providers) to compute only the new values and updates the cache.
 - This design is essential for performance during walk‑forward validation: the same pricer instances are reused across all folds, so that heavy pricing operations are performed only once per instrument per date, and only for the measures actually needed.
@@ -486,37 +579,105 @@ into orders is **action group synthesis**, recorded in the `ActionGroupLog`.
   (`StrategyRun(strategy_id, result)`), where it has a real consumer.
   It returns :class:`ActionGroup` objects (one per action scope).  There is no
   `requires_portfolio_state` / `requires_trade_history` flag and no
-  `generate_signals()`: the loop always builds the T-1 position book and its
-  trade history, so the flags that used to gate the snapshots are gone.
+  `generate_signals()`: the loop always builds the T-1 position book and never
+  a trade history, so the flags that used to gate the snapshot are gone.
 
 - **`DataView` (T-1 clamped).**  The loop builds one `DataView` per loop day and
   it is the **only** market-data handle the signal receives — the signal holds
   no feed of its own.  `get_price` raises when asked for an `as_of` after the
   cutoff (`T - 1`) and `get_series` end-clamps to it, so the loop day's own
-  close is structurally unobservable.  Per-instrument calendar scoping
-  (`BacktestConfig.ticker_to_calendar_code`) applies only to `as_of` /
-  last-valid-day resolution; `get_series` deliberately never filters rows by
-  calendar (a price row on a holiday-listed day is kept — the anomalous-day
-  case).  The sizing read is `DataView.reference_price`, exactly
-  `get_price(ticker)`: the last observable (calendar-valid when mapped) close at
-  or before the cutoff.  The loop day's own close is unreachable by
-  construction, and there is no forward-fill limit — absence of any observation
-  at or before the cutoff is the only `None` case.
+  close is structurally unobservable.  Series reads are **calendar-authoritative
+  at the `DataFeed`**: `get_series` is dense on calendar-valid days (`NaN` where
+  no observation) and excludes calendar-invalid rows.  `DataView` performs no
+  calendar math — it reads the feed's already-masked series.
+  `get_price(as_of=None)` resolves to the most recent **actual observation** at
+  or before the cutoff via `DataFeed.get_latest_observation` (a backward walk
+  over the raw rows; a trailing `NaN` is skipped) — no dense series is built;
+  strict lookups require an explicit `as_of`.  The sizing read is
+  `DataView.reference_price`: the most recent
+  **actual observation** at or before the cutoff, with `reference_price_date`
+  returning the observation's date.  The loop day's own close is unreachable by
+  construction, and there is no staleness bound — absence of any observation at
+  or before the cutoff is the only `None` case.  Signals size from
+  `reference_price` and record the observation date on the structure's
+  `StructureSpec.reference_price_date`.
+
+  **B2 reversal (superseded).**  An earlier Task 5d‑1b added a
+  `max_staleness_days` bound to `reference_price`: a gap longer than the bound
+  resolved to `None` and the entry was silently skipped.  That bound is
+  **removed**.  A market closed for a week should not block sizing on the first
+  re-open day — the correct reference is the last real observation — and the
+  silent skip is replaced by post‑hoc visibility through
+  `StructureSpec.reference_price_date`.  Because the date rides each structure,
+  a basket whose legs (e.g. SPY and HSI) are sized on different days due to
+  different market holidays records each structure's own observation.  The
+  `_last_data_day_at_or_before_cutoff` walk is likewise gone; `reference_price`
+  and `reference_price_date` share `_latest_observation`, i.e.
+  `DataFeed.get_latest_observation` — a backward raw-row walk under the same
+  calendar masking, so a sizing read no longer generates a dense
+  `pd.date_range` / `reindex` for the whole history.  `get_price(as_of=None)`
+  reads the same helper directly rather than delegating to a sizing method;
+  `DataView.get_series` (the alpha lookback) keeps the dense contract.
 
 - **`BaseSignal.is_tradable(date, tickers) -> bool`.**  True iff every ticker's
-  market is open on `date`.  It reads the provider and the
-  `ticker_to_calendar_code` mapping the signal was constructed with.  Unmapped
-  tickers are **fail-closed** (a configured provider + missing code raises); a
-  signal with no provider is calendar-blind.  Signals call it before emitting,
-  so the engine needs no check stage and a closed day is silent.
+  tradable calendar is open on `date`.  It reads the provider, which resolves
+  each ticker's tradable calendar from **reference data** via
+  `CalendarProvider.is_instrument_tradable` (§3.5).  A ticker with no instrument
+  reference row is **fail-closed** (a configured provider raises
+  `FileNotFoundError`); a signal constructed with no provider is
+  **calendar-blind** and returns `True` for every date.  Signals call it before
+  emitting, so the engine needs no check stage and a closed day is silent.
 
-- **`ActionGroupLog`** is the run's append-only emission log; **`PositionBook`**
-  is the read-only T-1 position snapshot.  A signal receives the log directly
-  and can inspect its emission history and its positions.  There is no
-  strategy-scoped view: the append-only behaviour is a convention, not a
-  structural guarantee, so **a signal can now call `log.append()`**.  That
-  trade-off is deliberate in a one-signal layer; a read-only view returns only
-  with a real multi-strategy need (recorded in the worklog).
+- **`PositionBook`** is the read-only T-1 read model: one type holding the loop
+  day that built it (`date`) and the active trades, with exactly two lookups.
+  `holdings(ticker)` walks trades -> structures -> legs and returns **every**
+  matching leg as a `(Holding, ...)` tuple in that order — a ticker can be
+  held twice, by two structures or by two legs of one — and choosing among
+  the legs is the caller's policy.  `resolve_structure(structure_id)` returns
+  `(owner_trade_id, snapshot)` for the first match in book order, or `None`;
+  a duplicate id across two trades resolves to the earlier trade instead of
+  raising, because the engine mints each id once and the book is a read
+  model, not a validator.  `date` is the loop day the snapshots were built
+  from, which the signal reading them the next morning sees as T-1.  The
+  example signal dereferences `holdings(ticker)[0]` only in its exit branch,
+  behind a `RuntimeError` when the count is not one: an invariant tripwire is
+  not a rejection path — it reports that the signal's own one-holding premise
+  is false, and makes no decision about whether to trade.
+
+- **`ActionGroupLog`** is the run's append-only emission log.  A signal
+  receives the log directly and can inspect its emission history; positions
+  come from the `PositionBook`.  There is no strategy-scoped view: the
+  append-only behaviour is a convention, not a structural guarantee, so **a
+  signal can now call `log.append()`**.  That trade-off is deliberate in a
+  one-signal layer; a read-only view returns only with a real multi-strategy
+  need (recorded in the worklog).
+
+- **One projection and one log.**  Each loop day builds one read-only view of
+  the book: the **live tree** (`PositionBook` → `TradeSnapshot` →
+  `StructureSnapshot` → `LegSnapshot`, rebuilt from `active_trades`).  The tree
+  answers *what do I hold right now* — sizes, marks, risk measures and tags as
+  of T-1 — so a structure that has closed is absent by construction.  Its tags
+  are normalised, never deduped: a snapshot's tags are exactly the tags the
+  live object holds.  History is the **action log**: `ActionGroupLog` holds
+  every emitted group, and `ActionGroupRecord.per_action_fill_status` carries
+  the ids each commit produced at the book's own depth,
+  `{action_id: {trade_id: {structure_id: fills}}}` — action → trade →
+  structure, the innermost level a dict of structures because a whole-book
+  `UNWIND` closes every structure of every trade.  A per-trade view (*when did
+  this trade open and close; is it still open; which group created it*) is
+  **reconstructible by replay** over that log, not a stored lookup:
+  `entry_date` is the emission date of the creating group (a `NEW` carrying a
+  `TradeSpec`), `exit_date` / `is_open` come from replaying the commits that
+  emptied the trade, and create-versus-address is read off each action's own
+  spec (`TradeSpec` creates; `trade_id` / `structure_id` address).
+  `BacktestResult.trade_history` remains the post-run record of the live
+  `Trade` objects — after this change the only `trade_history` in the
+  codebase — and `Summary` keeps consuming it.  Absent lifecycle dates are
+  `None` throughout — a trade with no entry projects `entry_date=None`, never
+  `""`, which sorts before every real date and would turn a missing date into a
+  wrong answer instead of an error.  No snapshot carries `exit_date`: the tree
+  is built from `active_trades` after `_settle_exits`, so the field would be
+  `None` for every element.
 
 #### 3.7.1 Action schema
 
@@ -525,24 +686,29 @@ The schema is **spec objects + actions + a group**:
 - **`LegSpec`** — one leg: `contract_spec` (a `ContractSpec` holding the
   immutable contract fields), `side` (a `Side`), `size`, and leg-level `tags`.
   The signed size is `size` for `LONG` and `-size` for `SHORT` (`signed_size`).
-- **`StructureSpec`** — a structure's **content**: `legs` and structure-level
-  `tags`.  **`legs[0]` is the anchor leg** (see below).  A multi-leg instrument
-  (call spread, straddle, FX forward, basket) is **one structure with multiple
-  legs**, atomic in lockstep.
+- **`StructureSpec`** — a structure's **content**: `legs`, structure-level
+  `tags`, and `reference_price_date` (the observation date of the reference
+  price used to size these legs; `None` if sized by other means).  **`legs[0]`
+  is the anchor leg** (see below).  Legal multi-leg shapes are
+  **intra-instrument**: call spread, vertical spread, calendar spread,
+  straddle.  A covered call or a collar mixes `instrument` (spot + option), so
+  it is **two structures**, quoted and costed separately.
 - **`TradeSpec`** — a new trade's content: `structures` and the trade-level
   `tags` (applied when the commit phase creates the trade).  A trade may
   contain **multiple structures**, which is how scaling-in and grouping are
   expressed; multiple structures per trade never model a multi-leg instrument.
 - **`Action`** — `type` (`NEW` / `UNWIND`), at most **one** `spec`
-  (`TradeSpec | StructureSpec | None`), `trade_id`, `structure_id`, and `size`
-  (the modification amount, a positive magnitude on the anchor leg).
+  (`TradeSpec | StructureSpec | None`), `trade_id`, `structure_id`, `size`
+  (the modification amount, a positive magnitude on the anchor leg), and
+  `action_id` (assigned at emission by the log; last, so positional
+  construction keeps its meaning).
 - **`ActionGroup`** — `provenance` (from the documented
   constants — `"signal"` for alpha), a required `actions` tuple (≥1), and the
   identifiers the log owns: `action_group_id` / `emission_date` (assigned at
-  emission; the log raises if a signal set either).  There is deliberately
-  **no** group-level `tags` (trade-level tags ride `TradeSpec`) and no
-  replacement-lineage field (replacement belongs to the deferred scaling rule;
-  see below).
+  emission; the log raises if a signal set either) plus one `action_id` per
+  action.  There is deliberately **no** group-level `tags` (trade-level tags
+  ride `TradeSpec`) and no replacement-lineage field (replacement belongs to
+  the deferred scaling rule; see below).
 
 **Anchor leg.**  `StructureSpec.legs[0]` is the **anchor** leg.  A modification
 quantity is expressed on the anchor; the other legs scale proportionally.  A
@@ -557,8 +723,11 @@ The action quantity is a positive magnitude:
 anchor_new   = sign(anchor_current) x |anchor_new|
 ```
 
-The action is direction-agnostic; the order delta's side comes from the leg's
-`Side`.
+The action is a **positive magnitude** `q` on the anchor leg; on a
+**modification** it is the action type against each leg's current signed size
+that sets direction — `NEW` grows, `UNWIND` shrinks — so an unwind buys on a
+short and sells on a long.  On **creation** direction comes from
+`LegSpec.side`.
 
 **Action-shape matrix (construction-time).**  Any shape not listed is rejected
 fail-loud by `Action.__post_init__`:
@@ -583,16 +752,23 @@ is on a partial add: the converter validates it against the book.
   matches shape (`TradeSpec` only on create, `StructureSpec` only on extend,
   `None` otherwise).
 - **Conversion-time** (book-dependent): the partial-unwind bound
-  `0 < quantity < |anchor_current|`, and structure↔trade consistency.  The two
-  named gates below are also conversion-time.
+  `0 < quantity < |anchor_current|`, structure↔trade consistency, and the
+  four-field contract rule for a created structure.
 
-**Granularity and gates.**  One `NEW` per trade creation or trade extension;
+**Granularity.**  One `NEW` per trade creation or trade extension;
 one `UNWIND` per scope addressed (a structure, a whole trade, or the whole
-book).  The single-action subset gates (pipeline/schema accepts the shape,
-conversion or the pipeline rejects): **multi-action groups** (the pipeline
-rejects >1 action before conversion), **multi-leg modifications**, and
-**short-structure partial modifications**.  A full-structure unwind is the
-atomic close and is always allowed.
+book).  A group may carry several `Action`s (see §3.8).  There is no gate: a
+structure-scoped modification is a **positive magnitude `q`** on the anchor,
+converted per leg, so multi-leg and short-structure modifications are both
+ordinary paths.  A full-structure unwind is the atomic close.
+
+**(deferred) Package-composition pricing.**  Quoting a covered call or a collar
+as one unit would need the cost calculator selected by *structure composition*
+instead of by the first leg's `(asset_class, instrument)`.  Deferred until
+options are in scope.  Consequence of quoting them as two structures: separate
+quoting never receives a package-price discount, so the size of the difference
+depends on the calculator and the execution model — and it never produces a
+wrong position.
 
 **Replacement lineage (deferred).**  There is no replacement-lineage field on
 `ActionGroup` today.  Replacement is a *scaling* concern: the scaling rule
@@ -604,16 +780,26 @@ Synthesis attribution is carried by `provenance` alone (`roll_rule` is a
 conscious reserved constant; `netting_rule` is deliberately **not** a
 provenance — netting is not an action-group source).
 
+**(planned) Intent vs. tag vs. provenance.** `provenance` answers *who emitted
+this group* (e.g. `"signal"`, `"roll_rule"`). `intent` answers *what this
+action-event is economically*, when the framework or a cost model must process
+it differently (only `"roll"` will carry framework semantics). `tags` answer
+*what this position is* for reporting (e.g. hedge, momentum); they live on the
+position, persist after the group, and are read by reports. Roll needs
+`intent`; hedge belongs in `tags`; flip and scale-in/out are standard
+processing and need no `intent` — a strategy may pass a free-form intent
+through, and the framework will not act on it.
+
 **Fractional policy (interim).**  An action keeps exact fractional values.
 Conversion carries them into `OrderLeg.quantity` unchanged: equity uses
 adjusted data and fractional shares are fine, so nothing rounds.  Lot rounding
 is deferred; no lot-sizing config exists.  A future risk/liquidity reduction
 that would zero the size is refused at action construction (`size > 0`), not expressed as a zero-sized modification.
 
-**Netting lineage reservation.**  The execution log reserves the full lineage
-`order ↔ action ↔ trade ↔ group` end-to-end: `order_id` →
-`action_group_id` → the group's actions' `trade_id` / `structure_id`.  This is
-the hook a future netting module hangs off.
+**Netting lineage reservation.**  The full lineage `order ↔ action ↔ trade ↔
+group` is reserved end-to-end by `OrderMapping`: `order_id` →
+`(action_id, trade_id, structure_id)` plus the `action_group_id ↔
+order_group_id` pair.  This is the hook a future netting module hangs off.
 
 **Netting is execution/order-layer.**  The action layer is netting-agnostic:
 position accounting reflects the economic effect whatever the order-level
@@ -625,25 +811,33 @@ never as an action-layer fate.
   continuation run is reproducible.
 
 - **SMACrossoverSignal** (example): parameters `short_window`, `long_window`,
-  `tickers`, `notional`, and `ticker_currency`.  It
+  `tickers` and `notional`.  It
   evaluates each ticker independently and converts the target notional into
   fractional shares via `notional / price` using `DataView.reference_price`
-  (the T-1 reference close).  It emits a
+  (the most recent actual observation at or before the T-1 cutoff), stamping
+  the new structure with
+  `reference_price_date = DataView.reference_price_date(ticker)`.
+  It emits a
   `NEW` action group (a `TradeSpec` carrying the trade tags) when the short SMA
   is above the long SMA and it holds nothing, and a structure-scoped `UNWIND`
   action group carrying the holding's `trade_id` and `structure_id` when it
   crosses back below.  It is fully stateless.
 
 - **Sizing (fractional, T-1).**  Notional → shares happens in the signal, at the
-  T-1 reference close, with no rounding.  Moving it into synthesis is future
-  work; the T-1 read is already structural, so no look-ahead is possible.
+  T-1 reference observation (the last real observation at or before the cutoff,
+  no staleness bound), with no rounding.  Lot rounding and multiplier math will
+  eventually be extracted into a shared helper in `BaseSignal`; keeping the
+  calculation in the signal layer avoids introducing target-vs-actual
+  reconciliation mismatches that would occur if conversion rounded lots.  The
+  observation date is persisted on the structure (`StructureSpec.reference_price_date`),
+  so a later reviewer can see exactly which day's price sized each trade.
 
 - **Separation of alpha and execution (as built).**  The alpha signal emits
-  `ActionGroup`s.  A synthesis stage (§3.8) runs a **synthesis rule chain** and
-  converts each surviving group into an `OrderGroup` of `Order` objects, which
-  pass straight to the execution seam (`backtester/execution.py`, §3.9).  There
-  is no strategy-layer check stage and no rejection path.  The signal never
-  builds an order.
+  `ActionGroup`s.  A synthesis stage (§3.8) runs the rules the signal declares,
+  then conversion turns each record into an `OrderGroup` of `Order` objects,
+  which pass straight to the execution seam (`backtester/execution.py`, §3.9).
+  There is no strategy-layer check stage and no rejection path.  The signal
+  never builds an order.
 
 #### 3.7.2 Trade and structure semantics
 
@@ -652,67 +846,110 @@ user-defined grouping of structures with **no single direction**; its **entry
 date is fixed** from open to close (set once when the first structure is added),
 and it exits when its **last** structure closes.
 
-**Empty-trade removal and `exit_date` are deferred until the ActionGroup
-completes.**  Under the multi-action gate this is trivially satisfied today
-(single-action groups cannot produce the intermediate empty state), so it is
-stated as **engine-program surface, unbuilt**.  Consequence to record: an
-empty-but-unremoved trade is **same-day re-openable**.
+**Empty-trade removal and `exit_date` settle at the end of the commit.**  After
+every action in a group is applied, `_settle_exits(date)` clears a stale
+`exit_date` on any trade that is non-empty again (a trade emptied by an UNWIND
+and re-populated by a later action in the same group is alive), then prunes
+trades with no active structures.  A trade legitimately exited in the commit
+has no active structures and keeps its `exit_date`.  Consequence: an
+empty-but-unremoved trade is **same-day re-openable**, and that path is now
+implemented.
 
 
-### 3.8 Order assembly: synthesis chain
+### 3.8 Order pipeline: synthesis and conversion
 
-Order assembly is a single **synthesis chain**, stateless, sitting between the
-signal and the execution seam.  It was once a single planned `OrderGenerator`
-(§3.7's legacy note):
+The order pipeline is **two** stateless stages sitting between the signal and
+the execution seam.  It was once a single planned `OrderGenerator` (§3.7's
+legacy note):
 
-1. **Synthesis chain** (`backtester/order_assembly.py`) — transforms the day's
-   **ActionGroup list** *before orders exist*.  Rules are
-   `rule(action_groups, ctx) -> list[ActionGroup]`.  By default the chain is
-   **empty**, so synthesis is a pass-through; `action_group_to_order_group`
-   converts each surviving group into an `OrderGroup` of `Order` objects, each
-   carrying its minted `order_id` and producing `action_id`.
-   `DEFAULT_RULE_ORDER` documents the rule order future plugins register
-   against — `("roll", "auto_unwind", "hedge_rebalance", "scaling")`.  Netting
-   is deliberately **absent**: it is an order-level module, not a synthesis
-   rule.  **The converter also runs the synthesis rule chain** — action group
-   synthesis and order conversion are colocated in `OrderAssembly`; netting
-   stays out-of-band.  `OrderAssembly` is one class today; it splits into
-   `SynthesisChain` + `OrderConverter` when the first concrete rule lands
-   (registered in `docs/phase2_plan.md`).
+1. **Synthesis** (`backtester/synthesis.py`) — the rules that mechanically
+   extend a day's decisions, run after the signal has emitted and before any
+   order exists.  A rule is `rule(records, ctx) -> list[ActionGroup]` and
+   returns **only newly created groups**, with `action_group_id` /
+   `emission_date` unset: `Synthesis.run` appends each returned group to the
+   action-group log, which stamps it, and extends the working set.  Synthesis
+   may therefore only **add** — removal and replacement are inexpressible
+   rather than checked.  There is no `rules` accessor; the engine builds
+   `Synthesis(signal.synthesis_rules)` once per run, before the conversion step.
+
+   A rule is **stateless**: a function of its arguments plus immutable
+   configuration, with any scratch local to one invocation (`Synthesis.run`
+   owns only its working tuple).  `records` is **day-scoped** — the groups
+   emitted or synthesised for the loop day, including a day on which the signal
+   emitted nothing, which is exactly the auto-unwind / roll / hedge case.
+   `ctx.action_group_log` is **run-cumulative** and already holds the earlier
+   days' records, so a rule that needs history filters by `emission_date`,
+   while a rule that wants today's decisions uses `records`.
+
+   Rules run in the order the signal declares them; that order is the only
+   ordering contract — there is no registry and no canonical tuple to keep in
+   sync.  No rule is wired in by default, so an unconfigured signal runs no
+   synthesis at all.  The intended sequence for the future mechanical rules is
+   roll -> auto-unwind -> hedge-rebalance -> scaling.  Netting is deliberately
+   **absent**: it is an order-level module, not a synthesis rule.
+
+2. **Conversion** (`backtester/order_conversion.py`) — pure one-to-one.
+   `build_order_groups(records, ctx, mapping_builder=None)`
+   converts each record's `ActionGroup` into one `OrderGroup` via
+   `action_group_to_order_group`, in the order received.  Conversion is a
+   module-level function holding nothing; `Synthesis` stays a class only
+   because it holds the signal's rule tuple.  The engine asserts
+   `len(order_groups) == len(records)` immediately after conversion, before the
+   duplicate-structure check.
 
    `build_order_groups` returns a `tuple[OrderGroup, ...]` — **exactly one OrderGroup
-   per input ActionGroup, positionally aligned** with the appended records.  It
-   receives the day's `action_ids` in parallel with the groups, so every `Order`
-   carries its producing `action_id`.  A synthesis rule that removes an input
-   group fails loudly: synthesis never rejects or drops, and rejection is
-   exclusively conversion-stage.
+   per record, positionally aligned** with the records it received.  The
+   records are the complete set for the loop day, produced by `Synthesis`.
 
-   Conversion resolves the T-1 book for structure-scoped actions and
-   materializes `Order` objects directly.  A structure-scoped modification
-   expresses its `size` on the anchor leg; every other leg's delta is the
-   anchor delta scaled by `leg.size / anchor.size` (the old share-of-total
-   distribution for the single-leg structures that modification permits;
-   multi-leg modification stays gated).  A whole-book or whole-trade UNWIND
-   fans out one full-close `Order` per addressed structure.
+   **Three separations at conversion.**  ``ContractSpec`` (intent) is resolved
+   into a **possibly-partial `Contract`** by
+   `pricer.resolve_instrument(spec_dict, trade_date=T)` for NEW legs; TARGET
+   legs copy `LegSnapshot.contract`.  Conversion passes the **trade date** (T):
+   it is a calendar anchor for tenor roll, not a licence to read T‑live market
+   data (§7).  `OrderLeg` therefore carries `(side, quantity, contract)` and
+   `Order` carries `(order_id, legs)` — no lineage, no book target.
+   Ownership is recorded on the frozen **`OrderMapping`** sidecar
+   (`backtester/order_mapping.py`): an edge `order_id → (action_id, trade_id,
+   structure_id)` and the group pair `action_group_id ↔ order_group_id`.
+   Conversion mints `trade_id` / `structure_id` for created content, appends
+   each edge once (never overwrites), and asserts positional invariants.
+
+   ``OrderMapping`` records the ownership edge at conversion, before execution
+   decides.  A BLOCKED order leaves its ``order_id → action_id, trade_id,
+   structure_id`` edge in the mapping; consumers needing "executed only" join
+   with the ``ExecutionGroupLog``.  Ownership decided at conversion; outcome
+   decided at execution.
+
+   **The `spec_dict`** is built from `ContractSpec` alone: `ticker`,
+   `asset_class`, `multiplier`, `currency`, then the spec's `params` in order.
+   It carries no `size`, `tags`, `structure_id`, `leg_id`, or `cost_leg`.
+   Missing `asset_class` and a `None` resolution both fail loudly at
+   conversion.  A structure-scoped modification carries a positive magnitude
+   `q` on the anchor leg; every leg's magnitude scales by
+   `|leg.size| x q / |anchor|` and its direction is the action crossed with
+   that leg's own sign, so an unwind buys on a short and sells on a long.  A
+   created structure's legs must share `underlying`, `asset_class`,
+   `instrument` and `currency` (`multiplier` is not compared); a mixed shape
+   fails loudly at conversion.  A whole-book or whole-trade UNWIND fans out one
+   full-close `Order` per addressed structure, each with its own mapping edge.
 
    `OrderGroup` carries an `order_group_id`, minted unconditionally at
-   construction, and is non-empty by construction (`orders == ()` raises
-   `ValueError`).  It deliberately carries **no** `action_group_id`: the engine
-   pairs each OrderGroup to its record by positional `zip`, and the execution
-   log reserves the `order ↔ action ↔ group` lineage end-to-end, so a future
-   netting author must not expect a back-reference on `OrderGroup`.
+   construction, and is non-empty by construction.  It carries **no**
+   `action_group_id`: the group pair lives on `OrderMapping`.
 
-   **Rule-emitted groups are rejected until the stamping stage lands**: a rule
-   may neither *add* a group that was never appended to the log nor *remove* an
-   input group.  The pre-stamp workaround is therefore structurally forbidden
-   (the stamping intermediate stage is the registered unlock — see
-   `docs/phase2_plan.md`).
+   **Accumulation.**  `OrderMapping` is frozen, but a run converts one batch per
+   day.  `Backtester` holds a private `OrderMappingBuilder`, writes edges
+   write-once during conversion, and freezes a single immutable `OrderMapping`
+   at the end of `run()`; that object is placed on `BacktestResult`.
 
-   **Multi-action gate.**  The single-action subset's pipeline rejects any
-   ActionGroup with more than one Action here, *before* order conversion.  It
-   is a **pipeline** rejection, not a schema one: the schema accepts the
-   `actions` tuple shape.  The crash on `build_order_groups` is intended; orphaned
-   records (already appended) are terminal.
+   **Multi-action groups.**  A single `ActionGroup` may carry several `Action`s.
+   Conversion produces one `OrderGroup` (one `Order` per action, in emission
+   order) and the group commits atomically.  Commit is **fail-loud, not
+   transactional**: every check sits where the fact it protects is used —
+   `_commit_apply` for the trade/structure lookup, `_assert_fills_match` for
+   the fill-to-leg alignment, `StrategyStructure.apply_deltas` for the size
+   arithmetic — and a mid-commit abort still has no rollback; multi-action
+   groups do not change that contract.
 
 **No order-side validation at the strategy layer.**  The engine has no
 rejection path: a signal emits only what it is willing to dispatch, and
@@ -721,40 +958,84 @@ closed market is handled by *not emitting*, not by rejecting downstream — whic
 is what keeps `stderr == 0`.  Eligibility / risk / margin / portfolio limits
 are portfolio-layer concerns (§10), not strategy-layer rules.
 
-**No disposition.**  An emitted `ActionGroup` has no action-layer fate.  Its
-record carries only order-layer facts, written once by
-`ActionGroupRecord.finalize(order_ids, order_outcomes, group_note=None)`:
-parallel non-empty `order_ids` / `order_outcomes`, each outcome an
-`OrderOutcome`, and a str-or-`None` `group_note`.  Write-once is a private
-`_finalized: bool` sentinel (never a data field), set only after validation
-succeeds.  An execution block is an *order outcome* (`OrderOutcome.BLOCKED`)
-plus an execution-log `blocked(DATA_MISSING)` — not a group fate.  Groups
-execute atomically: one failed probe blocks every order in the group, and the
-passing orders record `GROUP_ATOMICITY:<trigger_order_id>`.
+**No disposition.**  An emitted `ActionGroup` has no action-layer fate, but its
+record does carry the group's execution facts, written once by
+`ActionGroupRecord.finalize(outcome, per_action_fill_status)`:
+`outcome` is an `ExecutionOutcome`, and `per_action_fill_status` is
+`{action_id: {structure_id: LegFill tuple}}` for a `FILLED` group or `{}` for a
+`BLOCKED` one.  Write-once is a private `_finalized: bool` sentinel (never a
+data field), set only after validation succeeds.  An execution block is a
+group `outcome` plus an execution-log record with `blocked_code="DATA_MISSING"`
+— not a separate disposition.  Groups execute atomically: one failed probe
+blocks every order in the group, and per-order `probe_status` preserves what
+each order's own probe decided.
 
 **Reserved synthesis paths.**
-- **Synthesis never rejects or drops.** It auto-generates mechanical actions
-  (roll, auto-unwind, hedge-rebalance) on their own schedule, and scaling in/out
-  *replaces* a signal action with derived actions.  An empty `OrderGroup` is
-  impossible by construction, so the old dropped-group branch cannot exist.
-- **`AggregationContext.execution_log` / `.calendar` / `.config`** are **reserved
-  for synthesis plugins** (Roll / Scaling will read prior fills, the provider,
-  and the run config when they land).  They are deliberately present and unused
-  until then; contrast the **removed** `ExecutionContext.calendar`, whose
-  consumer moved to the signal's tradability gate.  Do not remove them as
-  "unused".  The context is **frozen** — a mutable context handed to every rule
-  would be a cross-rule contamination hazard.
+- **Synthesis only adds.**  A rule returns newly created groups — never a
+  transformation of the input — so removal and replacement are inexpressible
+  rather than checked, and the log's stamping is the only way a rule-emitted
+  group reaches conversion.  Synthesis auto-generates mechanical actions (roll,
+  auto-unwind, hedge-rebalance) on their own schedule; scaling in/out would
+  *replace* a signal action with derived actions, which is why it is deferred
+  (below).  An empty `OrderGroup` is impossible by construction.
+- **`AggregationContext.execution_log` / `.calendar`** are **reserved for
+  synthesis plugins** (Roll / Scaling will read prior fills and the provider when
+  they land).  They have no production reader today and are deliberately kept;
+  contrast the **removed** `ExecutionContext.calendar`, whose consumer moved to
+  the signal's tradability gate.  Do not remove them as "unused".  `.config` is
+  **not** reserved: conversion reads it for `data_feed` and
+  `asset_class_configs` (`order_conversion`, `_new_order_leg`), and a future rule
+  may read it too.  The context is **frozen** — a mutable context handed to every
+  rule would be a cross-rule contamination hazard.
+  The `action_group_id ↔ order_group_id` pair has no production caller today —
+  the dispatch loop holds the record directly.  Reserved for the future netting
+  module, same posture as `AggregationContext.execution_log` / `.calendar`; do
+  not remove as unused.
 
 **TradingSchedule (future):** adjusts a fixed-frequency schedule (e.g., "every
 Monday") by recomputing the first fully open day of the week using the
 CalendarProvider, remaining stateless.  Scaling / hedge / roll rules arrive as
-synthesis rules (transform action groups).
+**synthesis rules**, which add groups rather than transform the day's set;
+scaling in and out additionally needs to retire the group it derives from,
+which is deferred (§3.8).
 
-**Future extension points (documented, not implemented).**  **Roll**, **flip**,
-**delta-hedge**, **scaling** rules, **netting**, **multi-action groups**,
-**multi-leg modifications**, and **short-structure partial modifications** are
-future engine-program surface.  The schema accepts their shapes; the pipeline
-and conversion gates reject them until the engine program lands.
+**(planned)** The scaling rule, when it lands, must not hold internal state — it
+reads prior `intent="scale_in"` / `"scale_out"` groups from the action log to
+decide whether further scale-in/out is allowed today. Stateless synthesis is a
+design invariant.
+
+**(deferred) Scaling and replacement.**  A scale-out that retires a group, and
+a scale-in that derives from it, are out of scope while synthesis is
+additive-only.  Three pieces are missing.  A retired group would stay in the log
+unfinalized, so `ActionGroupRecord` needs a superseded-before-execution fact
+(`finalize` is write-once and cannot express "never dispatched").  The derived
+group needs lineage back to the original.  And the next scale-in must be
+reconstructed from the log, not from internal state.  Note also that
+`AggregationContext` offers no sanctioned T-1-clamped market-data interface:
+`config.data_feed` is reachable from a rule, but reading it directly bypasses
+the vintage contract (§7).  Until those pieces exist, scaling cannot be
+expressed as an additive rule.
+
+**Future extension points (documented, not implemented).**  **flip**,
+**delta-hedge** and **scaling** rules are future engine-program surface, and
+**netting** remains a future order-layer module.  The schema accepts their
+shapes; the pipeline rejects them until the engine program lands.
+Multi-leg and short-structure partial modifications are **not** on this list:
+both are ordinary paths since conversion became magnitude-based and commit
+applies per-leg fills (§3.7.1).
+
+**(planned) Roll — synthesis rule + commit special case (not an action type).** Roll will be expressed as one ActionGroup carrying `[UNWIND(old_structure), NEW-extend(same trade, new_structure)]` with `intent="roll"`. Atomicity comes free from the multi-action group. `intent` is a free-form label on `ActionGroup` (only `"roll"` will carry framework semantics), propagated to `ActionGroupRecord` and `ExecutionGroupRecord`.
+
+When commit applies an `intent="roll"` group, it will perform three roll-specific writes:
+1. `new_structure.entry_date = old_structure.entry_date` — inherits the position's economic age.
+2. The new structure's per-leg `daily_total_pnl` will be set to the **concatenation** of the old structure's per-leg `daily_total_pnl` (ending at the roll date) plus the new structure's own per-leg daily P&L (starting the roll date). The new structure therefore carries one continuous P&L series from the inherited `entry_date`.
+3. `new_structure.replaces_structure_id = old_structure.structure_id` (or a `lot_id` scheme, chosen when the feature lands).
+
+**Double-count must be prevented in `_extract_structure_data`, not just in aggregation.** `_extract_structure_data` iterates `trade.structure_history` directly and asserts per-structure P&L length matches `[structure.entry_date, trade.exit_date]`. The rolled-out old structure's `daily_total_pnl` ends at the roll date, so the assertion would fire on the old structure unless `_extract_structure_data` explicitly excludes structures whose P&L was folded into a successor. The roll implementer must decide the mechanism (e.g. zero the old structure's `daily_total_pnl` at roll commit so the length aligns; or mark the old structure `rolled_into=<new_structure_id>` and have `_extract_structure_data` skip it). Decide at roll-implementation time.
+
+Downstream consumers (FIFO ordering, `trade_breakdown` lot grouping, cost-model roll pricing) will read the explicit field or `intent` — no inference. `Trade.entry_date` and `StrategyStructure.entry_date` remain their own fields; the roll case is an explicit inheritance performed by commit.
+
+The `roll()` / `roll_structure()` stubs are removed; the ROLL-action type is not used.
 
 **Layer table (netting as a future slot).**
 
@@ -785,16 +1066,28 @@ its (and the other plugins') reads.
   composition mapping records quantity contributions per pre-net order, not
   per-fill allocations.*
 - *Synthesis auto-generates mechanical actions (roll, auto-unwind,
-  hedge-rebalance) on their own schedule; scaling in/out replaces a signal's
-  action with derived actions to distribute execution over time. Synthesis does
-  not reject or drop.*
-- *`ExecutionRecord` now carries the durable `order_group_id` / `action_id`
-  foreign keys, plus `probe_status` / `blocked_by` for group atomicity.*
+  hedge-rebalance) on their own schedule; scaling in/out will replace a
+  signal's action with derived actions to distribute execution over time.
+  Synthesis only adds: a rule returns new groups and the log stamps them, so
+  removal is inexpressible and needs no gate.*
+- *`ExecutionGroupRecord` **embeds** the `OrderGroup` it is about, so the
+  durable `order_group_id` is read as `record.order_group.order_group_id` and
+  the group's `orders` and per-order `fills` travel together, plus
+  `probe_status` / `blocked_code` for group atomicity — `blocked_code` names
+  the category, and *which* orders blocked is `probe_status`, keyed by
+  `order_id`.  The record is complete at construction (the two mappings are
+  shallow copies taken there), so `ExecutionGroupLog.append` adds no fact of
+  its own and stores the object it was handed.  The
+  `action_group_id ↔ order_group_id` pair lives on `OrderMapping`, not on the
+  record.*
 
-**Referenceability.**  The id chain is `action_group_id` → `action_ids`
-(parallel to `actions`) → `order_group_id` → `order_ids` → `fill_id`.
-`ActionGroupRecord` carries the action-group facts (`order_ids`,
-`order_outcomes`); each `Order` carries its own `order_id` and `action_id`.
+**Referenceability.**  The id chain is `action_group_id` → `action.action_id`
+(carried by the action itself, not by a parallel array) → `order_group_id` →
+`order_id` → the order's `LegFill` tuple.  `OrderMapping` owns
+`action_group_id ↔ order_group_id` and
+`order_id → (action_id, trade_id, structure_id)`.  `ActionGroupRecord` carries
+`outcome` and `per_action_fill_status`; `Order` carries only its own
+`order_id`.
 
 ### 3.9 Backtester
 
@@ -802,19 +1095,20 @@ its (and the other plugins') reads.
   - `signal` – the `BaseSignal` instance that generates action groups.
   - `start_date`, `end_date` – the simulation period.
   - `calendar_provider` (required, no default) and `simulation_calendar_codes` – the union simulation calendar (§3.5).
-  - `data_feed` and `ticker_to_calendar_code` – the feed the daily T-1 `DataView` draws from, and the ticker → calendar-code mapping the `DataView` uses for per-instrument scoping (§3.7).
-  - `order_assembly` (default `None` → empty synthesis rule chain) – the order-assembly seam (§3.8).
-  - `execution_backend` (default `None` → `SimulatedExecution`) – the backtest/live parity boundary (`backtester/execution.py`).
-  - `asset_class_configs` – a dictionary mapping each **asset class** to an `AssetClassConfig` dataclass.  
+  - `data_feed` – the feed the daily T-1 `DataView` draws from and the source of the instrument reference row the order-side conversion reads (`get_instrument_metadata`, `get_series_calendar`; §3.5, §8.1).
+  - `execution_backend` (default `None` → `SimulatedExecution`) – the backtest/live parity boundary (`backtester/execution.py`).  There is no converter object on the config: the pipeline is built from the signal's `synthesis_rules` on every run.
+  - `asset_class_configs` – a dictionary mapping each **`(asset_class, instrument)`** tuple to an `AssetClassConfig` dataclass.  The key is built from the resolved `Contract`'s identity fields, which reference data stamped at conversion; a config entry is selected by both the broad class (`equity`, `fx`, `rates`) and the specific instrument (`spot`, `future`, `option`, ...).  
     An `AssetClassConfig` contains:
     - `pricer` – the `BasePricer` instance responsible for pricing all instruments of this asset class.
     - `risk_measures` – a list of PnL decomposition/risk measures to compute for all instruments of this type (e.g., `['mtm','carry']` for FX forwards, `['delta','gamma','vega']` for options). An empty list means no decomposition.
-    - `pnl_calculator` – an **optional** instance of `AssetPnlCalculator` (see Section 3.12). Required when `risk_measures` is non‑empty; the backtester delegates to this calculator for all component‑PnL computations. If `None` or absent, no decomposition is performed.
+    - `pnl_calculator` – an **optional** instance of `AssetPnlCalculator` (see Section 3.12).  `risk_measures` alone is enough to store risk data: the daily risk step writes `pricer.risk_measures(...)` into `LegState.risk_measures`, and the snapshot carries the latest value whether or not a calculator exists.  Only P&L decomposition needs a `pnl_calculator`, and that path is not built (§3.12); if `None` or absent, no decomposition is performed.
     - `record_pricing_inputs` – an optional boolean (default `False`). If `True`, the pricer is instructed to return the raw pricing inputs (e.g., implied vol, forward price) that were used on each date. These are stored on `LegState.pricing_inputs`.
+
+    `pnl_calculator` must be `None` until the P&L-decomposition path (§3.12) lands. `Backtester` raises `NotImplementedError` if any `AssetClassConfig` sets it non-`None`; the field is kept so the forward shape stays stable.
 
 - **No pre‑defined instrument universe.** The backtester does not hold a list of instruments ahead of time.  
   Instruments are created dynamically from the orders a signal's **`ActionGroup`s** become: the signal emits action groups, synthesis (§3.8) converts them into `Order` objects, and each `Order` specifies the `Contract` (ticker, asset class, multiplier, etc.) that the backtester uses to open a new `Trade`.  
-  If a signal generates an instrument whose `asset_class` is not recognised (i.e., not present in `asset_class_configs`), the backtester raises an error immediately.
+  If a signal generates an instrument whose `(asset_class, instrument)` key is not present in `asset_class_configs`, the backtester raises an error immediately.
 
 - **Internal state:**
   - `active_trades` – list of currently open `Trade` objects. These are the *only* positions that are marked to market each day.  
@@ -822,8 +1116,9 @@ its (and the other plugins') reads.
   - `trade_history` – list of **all** trades ever opened. A trade is added to `trade_history` when it is first created and **never removed**.  
     After a trade is closed, it remains in `trade_history` in its final state; it is simply removed from `active_trades`.  
     `trade_history` provides the immutable, complete audit trail for post‑backtest analysis.
-  - `action_group_log` – the run's append-only **action-group log** (reset at the start of each run): every emitted group plus the facts written once by `ActionGroupRecord.finalize`: `order_ids` / `order_outcomes` (per-order ids and position-change facts) and `group_note` (a reserved group-level annotation).  The log also mints `action_ids`, parallel to the group's actions.  The id chain is `action_group_id → action_ids → order_group_id → order_ids`.
-  - `execution_log` – the run's write-once **execution log** (reset each run): one terminal record per execution outcome (`FILLED` with a `fill_id`, or `BLOCKED` with a `blocked_code`), plus the trade↔execution linkage.  Data-availability blocks live here.
+  - `action_group_log` – the run's append-only **action-group log** (reset at the start of each run): every emitted group plus the facts written once by `ActionGroupRecord.finalize`: `outcome` and `per_action_fill_status` (per-action, per-structure `LegFill` tuples).  The log also stamps one `action_id` onto each action, so the id chain is `action_group_id → action.action_id`, paired to `order_group_id` on `OrderMapping`.
+  - `execution_log` – the run's append-only **execution-group log** (reset each run): one record per order group, **embedding** the `OrderGroup` it is about and carrying `date`, `outcome`, per-order `fills` and `probe_status`.  The record is complete at construction, so `append` stores the object it was handed (`append(record) is record`) and the mappings inside are shared, not copied.  Data-availability blocks live here (`blocked_code`).
+  - `order_mapping` – the frozen conversion sidecar (frozen from a private builder at the end of `run()`), placed on `BacktestResult`.
 
 - **Daily loop order:**  
   For each trading day T (as determined by the `CalendarProvider`'s union simulation calendar — `BacktestConfig.calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)`):
@@ -831,7 +1126,7 @@ its (and the other plugins') reads.
   1. **Compute PnL (T‑1 → T):**  
      For every leg in every active structure of every active trade:
        - Ask the pricer for `price_today` by calling `pricer.price(contract, date=T)`.
-       - **If the price is `None`** (critical data missing beyond the forward‑fill limit):
+       - **If the price is `None`** (no observation on that calendar-valid day):
            - Append `NaN` to the leg’s `daily_total_pnl` list.
            - Do **not** change the leg’s `current_price` (the last valid mark is retained).
            - Skip any risk decomposition or component‑PnL computation for this leg today.
@@ -840,11 +1135,12 @@ its (and the other plugins') reads.
              `daily_pnl = (price_today - leg.current_price) * multiplier * leg.current_size`.
            - Append `daily_pnl` to the leg’s `daily_total_pnl` list.
            - Update `leg.current_price = price_today`.
-           - **If decomposition is configured** (the asset class’s `AssetClassConfig` includes both `risk_measures` and a `pnl_calculator`):
-               - Call `pricer.valuation_data(leg_state.contract, date=T, risk_measures)` to get today’s building‑block numbers.
-               - From the leg’s valuation‑data time series, retrieve the most recent **non‑NaN** entry for each required measure (this gives the T‑1 values).
+           - **PnL decomposition is not built (planned, §3.12).**  No `AssetPnlCalculator` exists and `LegState` carries no component-P&L series; `Backtester.__init__` raises `NotImplementedError` when any `AssetClassConfig` sets `pnl_calculator`, which is what makes the absence loud at construction instead of silent in the output.  The risk measures the block below consumes *are* collected today — by the risk step (§3.9 item 3), from `risk_measures` alone.  What follows is the intended shape, not current behaviour:
+           - **If decomposition is configured** (as designed: the asset class’s `AssetClassConfig` includes both `risk_measures` and a `pnl_calculator`):
+               - Call `pricer.risk_measures(leg_state.contract, date=T, risk_measures)` to get today’s per‑unit risk measures.
+               - From the leg’s `risk_measures` time series, retrieve the most recent **non‑NaN** entry for each required measure (this gives the T‑1 values).
                - Pass the T‑1 and T data to the calculator:  
-                 `component_pnls = pnl_calculator.compute_component_pnl(leg_state, prev_data, curr_data, risk_measures)`.
+                 `component_pnls = pnl_calculator.compute_component_pnl(leg_state, prev_risk_measures, current_pricing_inputs, risk_measures)`.
                - Append each returned value to the corresponding component‑PnL list on the `LegState` (e.g., `leg_state.delta_pnl.append(...)`).
            - **If `record_pricing_inputs` is enabled** (unconditional block after the
              price‑available/missing branch): call `pricer.pricing_inputs(contract, date=T)`
@@ -857,71 +1153,79 @@ its (and the other plugins') reads.
 
   2. **Request and execute today’s orders (the action-group pipeline, as built):**  
       The Phase 1 `signal.generate_signals()` call is gone. Each day the loop:
-      1. builds the T-1 `DataView`, the `PositionBooks` and the `AggregationContext`;
+      1. builds the T-1 `DataView`, the `PositionBook` and the `AggregationContext`;
       2. calls `signal.generate_action_groups(data_view, action_group_log, position_book)` — the live log and book directly;
-      3. appends the returned groups to the **action-group log** (`action_group_id` and `emission_date` are stamped at emission; the loop asserts the emission date is `T`);
-      4. runs **order assembly** (§3.8), producing a `tuple[OrderGroup, ...]` — one OrderGroup per input group, positionally aligned — each holding `Order` objects with their own `order_id` / `action_id`;
-      5. for each record/OrderGroup pair **in order**, dispatches the group to the **execution seam** (`backtester/execution.py`) — the execute → finalize → commit ordering lives in one function, `_dispatch_synthesized_order`.
+      3. appends the returned groups to the **action-group log** (`action_group_id`, `emission_date` and one `action_id` per action are stamped at emission, group and actions in a single `replace`; the loop asserts the emission date is `T`);
+      4. runs the **synthesis stage** over those records (`Synthesis(signal.synthesis_rules).run(records, ctx)`; §3.8) — a rule may only add groups, and the stage runs even on a day the signal emitted nothing;
+      5. runs **order conversion** (§3.8), producing a `tuple[OrderGroup, ...]` — one OrderGroup per record, positionally aligned, with the count asserted immediately — each holding `Order` objects with their own `order_id`; conversion also writes ownership edges and the group pair into the run's `OrderMapping` builder;
+      6. for each record/OrderGroup pair **in order**, dispatches the group to the **execution seam** (`backtester/execution.py`) — the execute → append → finalize → commit ordering lives in one function, `_dispatch_synthesized_order`.
 
-      - **No rejection path.**  A group either fills (and commits) or blocks at execution.  The per-order ids and outcomes are recorded on the record (`order_ids`, `order_outcomes`).  A missing price (data gap beyond the forward-fill limit) is an *order outcome*: the execution backend decides it, the engine writes an execution-log record `blocked(code="DATA_MISSING")` (plus the single warning) and does **not** commit to the book (Flow A).  An order built but blocked is discarded before persistence — never added then removed.  The signal is responsible for not emitting on a closed market (§3.7).
+      - **No rejection path.**  A group either fills (and commits) or blocks at execution.  The group's `outcome` and `per_action_fill_status` are written once by `finalize`.  A missing price (no observation on that calendar-valid day) is a group outcome: the execution backend decides it, the engine writes one execution-group record `blocked(code="DATA_MISSING")` (plus the single warning) and does **not** commit to the book.  An order built but blocked is discarded before persistence — never added then removed.  The signal is responsible for not emitting on a closed market (§3.7).
       - *Implementation note:* the position book and trade-history snapshot are now built **every** day (the 5a rewrite removed the `requires_*` gates), an O(#trades) cost that is negligible at strategy trade counts.
 
-     - **Instrument resolution (all `NEW` orders):**  
-       For every `NEW` order, before creating any `Trade` or `StrategyStructure`, the backtester passes each leg dictionary to the appropriate pricer via `pricer.resolve_instrument(leg_dict, date=T)`.  
-        - If the pricer returns a `Contract`, the backtester uses it to construct the `LegState`.  
-        - **Infrastructure keys discarded:** The common‑keys filter (see §3.1) strips `"cost_leg"`, `"structure_id"`, `"leg_id"`, and both calendar fields so they never appear in `Contract.params`.  
-        - The pricer stamps `Contract.trading_calendar_code` from its constructor-injected `ticker_to_calendar_code` mapping — this is the only place the field is populated.  
-        - The backtester then calls `pricer.price(contract, date=T)` to obtain the execution price. This value is set as both the `entry_price` and the initial `current_price` of the leg.  
-        - If the pricer returns `None` (required market data missing), the `NEW` order is blocked at execution.  
-        This step completely isolates all instrument‑specific parameter resolution inside the pricer. The backtester has no knowledge of how any missing fields were filled in.
+      - *Snapshot risk (finding 2.4, resolved):* `_build_portfolio_state` copies
+        each measure's latest `LegState.risk_measures` value into
+        `LegSnapshot.risk_measures` through `_snapshot_risk_measures` (a fresh
+        dict each call; an empty series, or a `NaN` latest value, is omitted
+        rather than handed to the signal).  `_compute_risk_for_date(T)` runs
+        immediately before the snapshot, so the value carried is that date's.
+        The book is the signal's only view of risk (§3.7), which is why the copy
+        matters: without it a hedge signal cannot see the delta it is hedging.
+        `component_pnls` is still hardcoded empty and follows `pnl_calculator`
+        (§3.12).
 
-      - **LegState construction, `leg_id`, and cost‑leg identification:** When the completed leg dictionary is returned by `resolve_instrument`, the backtester constructs the `LegState` object. At this point, the backtester:  
-        1. Generates a globally unique `leg_id` (e.g., a UUID) and stores it on the `LegState`. This `leg_id` remains unchanged for the lifetime of the leg object.  
-        2. Inspects the resolved leg dict for the `"cost_leg"` boolean. If `true` (or if the structure has only one leg and the field is omitted), the `cost_leg` flag is set on the `LegState`.
+     - **Conversion-side instrument resolution (all `NEW` orders, trade-date anchor):**  
+       Conversion (not commit) resolves every NEW leg: `pricer.resolve_instrument(spec_dict, trade_date=T)`, where `spec_dict` is built from the `ContractSpec` (§3.8).  
+        - The returned `Contract` may be **partial** (T-live terms such as `strike` not yet written into `params`); it is stored on the `OrderLeg` and superseded by the completed copy at execution.  
+        - **Anchor:** `trade_date` is `ctx.date` (the loop day T) unconditionally — there is no T-1 fallback. Tenor arithmetic anchors to the trade date; conversion still may not read T-live market data (§7).  
+        - **Infrastructure keys discarded:** the common-keys filter (see §3.1) strips `"structure_id"` and `"leg_id"` so they never appear in `Contract.params`.  `tags` / `cost_leg` are no longer infrastructure keys because the spec emits neither.  
+        - A missing `asset_class` or a `None` resolution is a **conversion-time** `ValueError` (fail loud); execution blocks only on `price()` returning `None`.  
+        This step completely isolates all instrument-specific parameter resolution inside the pricer. The backtester has no knowledge of how any missing fields were filled in.
+
+      - **LegState construction, `leg_id`, and completion (execution, T data):**  
+        At execution the backend completes each leg's contract (`pricer.complete_contract(contract, T)`; a no-op for instruments with no T-live fields), prices it, and builds a `LegFill(contract, signed_size, price)`.  Commit then constructs each `LegState` from that fill:
+        1. Generates a globally unique `leg_id` (e.g., a UUID); it remains unchanged for the leg's lifetime.  
+        2. Uses `fill.contract` as the leg's contract and `fill.price` as both `entry_price` and the initial `current_price`.  There is no re-resolve and no fresh `price()` call at commit.
+
+     - **Book commit reads the action-log record.**  After `execute_group`,
+       `execution_log.append(execution_record)` and
+       `action_record.finalize(outcome, per_action_fill_status)`, the execution
+       record is not consulted again: commit reads the action record's **fills
+       only**.  Sizes are each fill's `signed_size`, one per leg, and
+       trade/structure come from the mapping.  There is no spec quantity, no
+       summed fill and no fraction — the book applies what was executed.
 
      - **`NEW` orders (Action = `'NEW'`):**  
-       (Legs have already been resolved into complete instrument specifications with entry prices set.)  
-       - **New trade (`trade_id` is `None`):**  
-         For each structure dict in `info`, create a new `StrategyStructure` from the resolved legs. If a `structure_id` is given, use it; otherwise, generate a unique ID. Add all structures to a new `Trade` (assign a new unique `trade_id`). Add the trade to `active_trades` and `trade_history`. Set `trade.entry_date = T` (the current trading day). Copy any tags.
-       - **Add structures to existing trade (`trade_id` not `None`, `info` contains structure dicts without `structure_id` or with `structure_id=None`):**  
-         Look up the trade by `trade_id`. For each structure dict, create a new `StrategyStructure` and call `trade.add_structure(...)`.
-       - **Partial‑add to a structure (`trade_id` not `None`, `info` has a single entry with an existing `structure_id` and a `'size'` key):**  
-         Look up the trade and the specific structure. Call `trade.add_to_structure(structure, date, additional_size=info[0]['size'])`. The structure scales its legs proportionally and records a partial‑add cost event.
+       - **New trade (`trade_id` is `None`, spec is a `TradeSpec`):** create a `StrategyStructure` per created order from its fills, add them to a new `Trade` whose id came from the mapping, and append the trade to `active_trades` and `trade_history`; `entry_date` is the loop day.  Trade tags come from `TradeSpec.tags`.
+       - **Add structures to an existing trade (spec is a `StructureSpec`):** create one `StrategyStructure` from the order's fills and call `trade.add_structure(...)` on the mapped trade.
+       - **Partial-add to a structure (`structure_id` set, no spec):** the order's fills are applied through `trade.apply_deltas(...)`, one signed delta per leg; each growing leg re-weights its own entry price.
 
      - **`UNWIND` orders (Action = `'UNWIND'`):**  
-       - **Full unwind of entire trade (`trade_id` not `None`, `info` is empty or missing):**  
-        Look up the trade. For each active structure, call `trade.unwind_structure(structure, fraction=1.0)`. Set `trade.exit_date = T` (the current trading day) and remove the trade from `active_trades`.
-       - **Full unwind of specific structures (`trade_id` not `None`, `info` contains structure dicts with existing `structure_id` and **no** `'size'` key):**  
-        For each such structure, call `trade.unwind_structure(structure, fraction=1.0)`. If the trade has no remaining active structures after these unwinds, set `trade.exit_date = T` and remove it from `active_trades`.
-       - **Partial unwind of a specific structure (`trade_id` not `None`, `info` has a single entry with an existing `structure_id` and a `'size'` key):**  
-         Let `unwind_fraction = info[0]['size'] / structure.current_size`. Call `trade.unwind_structure(structure, fraction=unwind_fraction)`. The structure records a partial‑unwind cost event. The trade remains in `active_trades` if any size remains.
+       Each order is resolved through `OrderMapping` to its own trade/structure, so structure-scoped, whole-trade, and whole-book forms share one loop:
+       - **Structure-scoped:** one order; each fill contributes a `(signed size, price)` pair and `trade.apply_deltas(...)` applies the pairs, so the structure re-weights its own entry price and nothing is written to the mark.  A structure left flat is removed and, when it was the last, sets the trade's `exit_date`.
+       - **Whole-trade / whole-book:** one full-close order per addressed structure, each leg's delta exactly `-size_i`; each order is applied by its own fills.
+        - There is no fraction: a full close is exact by construction, and a partial is whatever its fills say, per leg.
+        - **Same-day settle:** after all actions in a group commit,
+          `_settle_exits(date)` clears a same-commit stale `exit_date` on any
+          trade that is non-empty again, then prunes emptied trades.  A trade
+          emptied and re-populated within one group stays open with
+          `exit_date is None`; a genuinely closed trade keeps its `exit_date`.
+          Across two same-day groups the first group prunes the emptied trade
+          before the second runs, so a cross-group re-open fails loudly at
+          `_commit_extend` — two groups are two atomic decisions.
 
-     - **`ROLL` orders (Action = `'ROLL'`):**  
-       *(Phase 1 limitation: `ROLL` execution is stubbed and raises `NotImplementedError`; the semantics below describe the intended Phase 2+ behaviour. The SMA example never emits `ROLL`.)*  
-       - `trade_id` must be provided.  
-       - For each entry in `info`:
-         - Look up the old structure by `old_structure_id` in the trade.  
-         - Create a new `StrategyStructure` from the `new_structure` dict (generate a new `structure_id` if not provided).  
-         - Call `trade.roll_structure(old_structure, new_structure, date=T)`.  
-           This records a single `roll` cost event on the old structure (based on its exposure), closes the old structure, and opens the new structure with a cost‑free `open` event. The new structure inherits the `original_entry_date` and tags of the old one (unless overridden).
-       - If after rolling, the trade still has active structures, it remains in `active_trades`.
+     - **`ROLL` orders:** not an action type. When roll lands (planned) it is a synthesis rule emitting `[UNWIND(old), NEW-extend(new)]` with `intent='roll'` in one ActionGroup — see §3.8.
 
-      - Tags are only applied when a new trade is created. For existing trades, the tags remain unchanged.
+      - Tags are applied only when a new trade is created. For existing trades, tags remain unchanged.
 
-      - **Cost‑exposure computation (commit phase, filled structures only):**  
-        Since Task 5b‑1 this lives in the **execution‑side** writer `write_cost_exposures` (`backtester/execution.py`), called during the commit phase for a **filled** structure only (a blocked order writes no cost event):
-        1. For each cost‑bearing leg in the affected structure(s) (identified by `leg_state.cost_leg`), call `pricer.compute_cost_exposure(leg, date=T)`.  
-        2. **For NEW orders**, the exposure is computed on the freshly‑constructed `LegState` using the entry price.  
-        3. **For UNWIND and partial‑add orders**, the exposure is computed on the **pre‑event** leg state (before `current_size` or `entry_price` are modified) — the writer runs before the lifecycle method mutates sizes.  
-        4. Collect the results into a `{leg_id: per_unit_dict}` mapping.  
-        5. If any `compute_cost_exposure` call returns `None` (data unavailable), log a warning and exclude that leg from the `cost_exposures` map for this event (the event is still recorded; the affected leg is simply treated as cost‑free for this transaction).  
-        6. Pass `cost_exposures` through `Trade` methods to the `StrategyStructure` lifecycle method, which stores it in the event log entry under `"cost_exposures"`.  
-        **No cost arithmetic is performed by the backtester** — it only collects and forwards the raw per‑unit metrics.
+      - **Cost is not computed at commit.**  The commit phase writes no cost exposure and no event log; cost is derived after the run from the execution log (§3.13).  `pricer.compute_cost_exposure` remains available to a cost calculator but is never called by the framework.
 
   3. **Compute risk at T (forward‑looking):**  
-     After all trades have been updated, for each remaining structure in `active_trades`, call `pricer.valuation_data(...)` for each leg to obtain current Greeks and other risk metrics (skip if the pricer returns `None`). Store these values on the `LegState`. They will be used for tomorrow’s PnL decomposition and, in future phases, for delta hedging decisions.
+     After all trades have been updated, for each remaining structure in `active_trades`, call `pricer.risk_measures(...)` for each leg to obtain current Greeks and other risk metrics (skip if the pricer returns `None`). Store these values on the `LegState`, scaled by the contract's multiplier and the leg's `current_size`, so each series is position-level and a structure-level sum is a position-level sum. They will be used for tomorrow’s PnL decomposition and, in future phases, for delta hedging decisions.
 
-     *Implementation note:* This risk computation uses the **post‑trade** portfolio — after all `NEW`, `UNWIND`, and `ROLL` orders for day T have been executed. Positions opened or modified today are included, ensuring that the stored greeks accurately represent the portfolio’s risk at the close of day T. This is essential for correct PnL decomposition on day T+1 and for any future delta‑hedging logic.
+     The step runs after commit, so `current_size` is the end-of-day position; a structure flattened today is padded with `0.0` by `_commit_apply`, the second writer of the series.
+
+     *Implementation note:* This risk computation uses the **post‑trade** portfolio — after all `NEW` and `UNWIND` orders for day T have been executed. Positions opened or modified today are included, ensuring that the stored greeks accurately represent the portfolio’s risk at the close of day T. This is essential for correct PnL decomposition on day T+1 and for any future delta‑hedging logic.
 
   4. **Move to next day.**
 
@@ -930,9 +1234,12 @@ its (and the other plugins') reads.
   - `trading_days: tuple[str, ...]` — the full simulation calendar (date strings).
   - `active_trades: tuple[Trade, ...]` — any trades still open at simulation end.
   - `last_processed_date: str` — the final date processed (empty string if no trading days).
-  This single object serves as the durable, self‑contained output for both the `Summary` module and for resuming a continuation run. The caller passes `result.trade_history` and `result.trading_days` to `Summary.generate(...)`. The backtester itself has no dependency on the `Summary` or `CostModel`.
+  - `execution_log: tuple[ExecutionGroupRecord, ...]` — the run's execution records, each complete at construction.
+  - `action_group_log: tuple[ActionGroupRecord, ...]` — the run's emitted action groups, one record each, finalized in place.
+  - `order_mapping: OrderMapping | None` — the frozen conversion sidecar.
+  This single object is the durable output: it carries every trade and its positions, both logs' records (`action_group_log`, `execution_log`) and the `OrderMapping`. The caller passes `result.trade_history`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)`. Resuming a run from it is **not implemented**: `run()` resets its logs and book unconditionally, and a continuation needs the action log seeded into a fresh run so a signal's `ctx.action_group_log` sees the prior history (Phase 3 Task 2). The backtester itself has no dependency on the `Summary` or `CostModel`.
 
-- **No cost or summary logic inside the backtester.** Cost events are recorded on structures but not evaluated; the `Summary` and `CostModel` are entirely external. This allows changing cost assumptions, FX rates, metric specs, or filtering rules without re‑running the simulation.
+- **No cost or summary logic inside the backtester.** Execution facts are recorded on the execution log but not costed; the `Summary` and `CostModel` are entirely external. This allows changing cost assumptions, FX rates, metric specs, or filtering rules without re‑running the simulation.
 
 - This design:
   - Follows the correct temporal order: PnL (backward) → Signal (now) → Risk (forward).
@@ -941,10 +1248,10 @@ its (and the other plugins') reads.
   - Leaves a natural hook for future delta hedging (after risk computation).
   - Decouples instrument universe from the backtester – signals decide what to trade.
   - Groups configuration by asset class, with consistent risk‑measure and data‑source settings.
-  - Fully separates cost calculation (deferred to the summary phase, via structure‑level event logs), so cost assumptions can be changed without re‑running the backtest.
+  - Fully separates cost calculation (deferred to the summary phase, via the execution log + `OrderMapping`), so cost assumptions can be changed without re‑running the backtest.
   - Maintains leg‑level daily P&L series and cumulative realised/unrealised P&L, enabling straightforward post‑backtest analysis and P&L attribution.
-  - Supports scaling‑in, scaling‑out, partial adds/unwinds, and rolling of structures, all through a uniform action-group interface.
-  - Is fully backward‑compatible with Phase 1: a single `'equity'` asset class, one pricer, no risk measures, no overrides, and every trade contains one structure with one leg.  With no `ticker_to_calendar_code` mapping configured (or no provider passed to the signal), the signal is calendar-blind, so gating changes nothing for a calendar-blind config.
+  - Supports scaling‑in, scaling‑out, partial adds/unwinds through a uniform action-group interface.
+  - Is fully backward‑compatible with Phase 1: a single `('equity', 'spot')` config entry, one pricer, no risk measures, no overrides, and every trade contains one structure with one leg.  With no provider passed to the signal, the signal is calendar-blind, so gating changes nothing for a calendar-blind config.
 
 - **Future extension – order retry on missing data:**  
   In later phases, a `'on_missing'` field could be added to `TargetTrade` dictionaries (values `'reject'` or `'retry'`). Retried orders would be held in a pending queue and executed on the first subsequent day with valid data, mimicking real‑world execution disruptions. This is not needed for Phase 1 daily‑frequency equities.
@@ -953,7 +1260,7 @@ its (and the other plugins') reads.
   The backtester’s complete state (active trades, trade history, leg time series) can be serialised at any point via `BacktestResult`. In future phases, the backtester will accept an optional `BacktestResult` as initial state, copying its tuples back into mutable internal lists and then running the daily loop normally from `last_processed_date` to a new `end_date`. The resulting `BacktestResult` is independent of the initial one. This enables three important workflows:
   - **Burn‑in periods in walk‑forward validation** – after training, carry open positions into the validation window, run a burn‑in phase, then continue into the evaluation phase without resetting state.
   - **Daily live out‑of‑sample comparison** – after deploying a strategy, run the backtester forward by one day (or any number of days since the last run) to produce the theoretical P&L, which can be compared against actual broker‑filled trades to monitor slippage. The resulting theoretical equity curve provides a pure, AUM‑independent view of strategy performance, serving as the benchmark against which actual realised P&L is compared.
-  - **General continuation** – a `run_continuation(new_end_date)` method will accept a previously saved `BacktestResult`, copy its state into the backtester, and run the daily loop to `new_end_date`. The signal is re‑instantiated from its type and parameters; any positional state is recovered from the initial `PortfolioState` (or `trade_history_snapshot`). The signal does not need to be serialized.  
+  - **General continuation** – a `run_continuation(new_end_date)` method will accept a previously saved `BacktestResult`, copy its state into the backtester, and run the daily loop to `new_end_date`. The signal is re‑instantiated from its type and parameters; any positional state is recovered from the initial `PositionBook` only. The signal does not need to be serialized.  
   **The `Summary` does not need to change** — it simply consumes `trade_history` and `trading_days` from any `BacktestResult`, whether from a fresh run or a continuation.
 
 - **Immutability:** `BacktestResult` uses tuples to prevent accidental addition/removal of items after a run. The individual `Trade`, `StrategyStructure`, and `LegState` objects are not yet recursively frozen. In Phase 2, a full freeze/re‑initialisation protocol will make these objects recursively immutable after the run (e.g., replacing mutable lists with tuples). When the deep‑freeze is added, the `Summary` will not require any changes because it only reads data.
@@ -974,11 +1281,54 @@ The `Summary` constructor takes a single dictionary with the following keys:
   
   Groups can be nested arbitrarily. A report’s effective filter is the logical AND of the root `'filter'` and the filters of all enclosing groups.
 
- - `missing_data_mode`: string, `'any'` (default), `'all'`, or `'per_leg'`. Applies to **all** reports in this run. To compare different missing‑data modes, call `generate()` again with a different value.
+ - `missing_data_mode`: string, `'allow_partial'` (default), `'all_or_nothing'`, or `'unaggregated'`. Applies to **all** reports in this run. To compare different missing‑data modes, call `generate()` again with a different value.
 
-   - `'any'` (default): Leg NaNs in P&L series are treated as zero; the true economic P&L is preserved. Risk series (`*_ts`) are left raw — portfolio‑level risk will show NaN on any day where a constituent leg has missing risk data.
-   - `'all'`: For every trade (including single‑leg trades), if any leg has genuine missing data on a day, the P&L of all legs in that trade is zeroed and deferred to the next valid trading day. This prevents one‑sided P&L moves from creating artificial drawdowns. Risk series (`*_ts`) are forward‑filled within the trade with the last known value on those days. Component P&L (`*_pnl`) follows the same deferral as the primary P&L. Legs from different trades are not affected by each other.
-   - `'per_leg'`: Unaggregated per‑leg series are used directly. Both P&L and risk series are left raw.
+   - `'allow_partial'` (default): Structure NaNs in P&L series are treated as zero; the true economic P&L is preserved. Risk series (`*_ts`) are zero‑filled at aggregation (`fillna(0.0)`), so a missing risk day reads as a measured zero — the registered defect described under step 2 below. It now fires for **genuine local** gaps only: an FX gap is bridged by the carried rate (step 4) and never reaches aggregation as `NaN`.
+   - `'all_or_nothing'`: For every trade, if any structure has genuine missing data on a day, the P&L of all structures in that trade is zeroed and deferred to the next valid trading day. This prevents one‑sided P&L moves from creating artificial drawdowns. Risk series (`*_ts`) are forward‑filled within the trade with the last known value on those days. Structures from different trades are not affected by each other. An **FX gap is not missing data**: the rate is carried before conversion (step 4), so the day reports a bridged value instead of being zeroed and deferred.
+   - `'unaggregated'`: Unaggregated per‑structure series are used directly. Both P&L and risk series are left raw.
+
+**Alignment implementation.**  The `'all_or_nothing'` mode is
+`Summary._missing_masks` + `Summary._apply_missing_masks` over
+`_group_structures_by_trade`: per trade, union the structures' genuine `NaN`
+masks on the trading-day index (`_missing_masks`), then re-derive each P&L
+series from the masked cumulative sum so the deferred day lands on the next
+valid day, and forward-fill `*_ts` series before reindexing them
+(`fill_value=0.0`) — `_apply_missing_masks`.  **The masks are computed once**,
+from the local-currency rows before any mutation, and the same dict is applied
+again to the converted rows: a local gap on a live, moving-rate day still
+produces a base-currency revaluation that has to be suppressed.  Applying a
+mask twice is a no-op: `*_ts` series are idempotent by nature (forward-fill of
+a filled series, reindex of an aligned one), and the P&L branch short-circuits
+once no masked day carries a value — pinned by the idempotency tests.  *Future
+(finding 2.5):* extract a
+`MissingDataAligner` if `Summary` keeps growing — this is a dataset transform,
+not a report concern, and `'allow_partial'` / `'unaggregated'` never enter it.
+
+**Dataset unit: the structure.**  After the cost/execution restructure the
+`Summary` dataset is one row per **structure**, not per leg.  Each row carries
+`trade`, `trade_id`, `structure`, `structure_id`, `ticker` /
+`currency` (from the structure's first leg's `Contract`), `tags`
+(structure tags), `gross` (the signed sum of the structure's leg daily P&L
+series), `cost` (the structure's log-derived cost series, zero-filled), `net`
+(`gross − cost`), and `*_ts` (the per-leg sum of each risk measure).
+The per‑leg keys `leg`, `leg_id`, `multiplier`, `params`, and `pricing_inputs`
+are no longer emitted.  Leg P&L series in one structure must share a length and
+index; a mismatch raises with the structure id.
+
+**`generate()` cost sources.**  `generate(trade_history, cost_model,
+trading_days, ..., execution_log=None, order_mapping=None)` derives the cost
+map from `cost_model.compute_costs(execution_log, order_mapping)`.  If a
+`cost_model` is supplied without both sources, `generate` **fails loud**.
+`_base_structure_data` holds the FX-converted dataset; the unit is the
+structure, and no legacy attribute name is retained.
+
+**Cost gaps are silent today.**  `CostModel.compute_costs` skips an order in
+three places — no calculator for the `(asset_class, instrument)` key, no fills
+on the order, no `structure_id` from the `OrderMapping` (§3.13) — and
+`compute_cost` returns a plain `float`, so an understated cost series is
+indistinguishable from a complete one.  *Future (finding 1.5):* report a
+`cost_data_gaps` series (the date × structure rows where a skip occurred)
+alongside `cost` / `net`, so missing-cost days are visible instead of absorbed.
 
 - `output`: optional output configuration.  
   - `'format'`: `'excel'`, `'csv'`, or `'parquet'`.  
@@ -1008,6 +1358,9 @@ These series are controlled by the standard `include` mechanism.
 | `'trade_summary'` | One row per trade with key attributes and P&L. | `include` | `'tags'`, `'gross_pnl'`, `'cost'`, `'net_pnl'`, `'underlying'` (comma‑separated tickers), `'holding_days'` (trading days alive, business days only). **When `capital` is provided:** `'gross_pnl_pct'`, `'cost_pct'`, `'net_pnl_pct'` — trade‑level P&L expressed as a percentage of capital. Trade ID, entry date, and exit date are always included regardless of `include`. If `include` is omitted, all groups are shown. |
 
 **`trade_breakdown` (Phase 2+)**  
+
+> **Phase status:** Specified, not built. One of the two deferred inspection surfaces, with `DataExtractor` (§3.11). Until one lands, leg- and structure-level drill-down is a manual walk over `BacktestResult.trade_history`; `missing_data_mode='unaggregated'` is the only structure-level daily matrix and is not a substitute.
+
 A hierarchical report that provides a multi‑level view of a trade's performance, risk, and instrument details. It is controlled by a `detail` parameter that is a **list of level names** to include. The available levels are:
 - `"leg"` – individual instruments with full detail.
 - `"structure"` – atomic groupings of legs.
@@ -1021,7 +1374,7 @@ Rows are output in a single table in the fixed nesting order `leg → structure 
 - **Leg** – finest detail. Contains full P&L (in local currency and, after FX conversion, base currency), cost, component P&L (e.g., `delta_pnl`, `gamma_pnl`), risk exposures (initial/current/exit for each greek, with `_local`/`_base` variants after FX conversion), and all keys from `Contract.params` as individual columns.
 - **Structure** – aggregates all legs belonging to the same structure. Shows combined P&L, cost, and risk measures; leg‑specific parameter columns are omitted. Since all legs within a structure share the same underlying by definition, risk measures are shown as net (signed sum) only.
 - **Lot** – aggregates all structures that share the same `lot_id`. This groups the original position and its subsequent rolls into a single continuous alpha‑intent record. All rolled structures operate on the same underlying, so risk measures are shown as net only.
-- **Underlying** – aggregates across all structures/lots with the same ticker. Risk measures are shown as net only, providing the total directional exposure to that market. P&L up to this level can still be displayed in the leg's local currency, since all legs under the same underlying share the same local currency.
+- **Underlying** – aggregates across all structures/lots with the same underlying. Risk measures are shown as net only, providing the total directional exposure to that market. P&L up to this level can still be displayed in the local currency when every structure under that underlying is in one currency; an underlying that spans currencies across structures is reported in base only (§3.10).
 - **Trade** – top‑level total for the whole strategy position. P&L and cost are always summed in the base currency (e.g., USD) when FX conversion is active, even if the trade involves only one local currency, so that trade totals can be meaningfully added across the portfolio. Local‑currency P&L is not shown at this level.
   Risk measures are grouped by asset class (e.g., `delta_equity_net`). **Net risk** is always shown. **Gross risk** (absolute sum) is shown only when the trade contains more than one underlying, and it is computed by first aggregating to the underlying level (net risk per underlying), then summing the absolute values of those per‑underlying net risks. This avoids double‑counting that would occur if absolute values were taken at the leg level. If the trade has only a single underlying, gross risk is omitted.
   Component P&L (e.g., `delta_pnl`, `gamma_pnl`) is always shown as **net**; there is no gross component P&L.
@@ -1043,9 +1396,9 @@ Rows are output in a single table in the fixed nesting order `leg → structure 
 
 **Output format for `'by_underlying'`:**
 
-When `'by_underlying'` is requested, the `Summary` returns a dictionary keyed by underlying ticker. Each value is itself a dictionary containing one DataFrame per requested metric group (e.g., `'equity_curve'`, `'drawdown_table'`, `'hit_ratio'`, `'metrics'`). The groups present depend on the `'include'` parameter.
+When `'by_underlying'` is requested, the `Summary` returns a dictionary keyed by `contract.underlying` (not by ticker, so two tickers on one underlying share a group). Each value is itself a dictionary containing one DataFrame per requested metric group (e.g., `'equity_curve'`, `'drawdown_table'`, `'hit_ratio'`, `'metrics'`). The groups present depend on the `'include'` parameter.
 
-In file/sheet naming, the underlying ticker is used directly as the sheet name (e.g., `HSI`, `SPX`). If the `by_underlying` report is inside a group, the group name is prefixed as usual (e.g., `momentum_HSI_equity_curve`). This keeps names short and matches the familiar convention of using the underlying ticker as the identifier.
+In file/sheet naming, the underlying is used directly as the sheet name (e.g., `HSI`, `SPX`). If the `by_underlying` report is inside a group, the group name is prefixed as usual (e.g., `momentum_HSI_equity_curve`). This keeps names short and matches the familiar convention of using the underlying as the identifier.
 
 All standard reports return their results as separate DataFrames (or sheets, if Excel output is specified). If you want a single combined table — for example, an overall metrics row alongside per‑underlying metrics — concatenate the relevant DataFrames yourself. This keeps the `Summary` focused on data production, not presentation.
 
@@ -1168,20 +1521,22 @@ summary = Summary(spec)
 
    1. **Local‑currency gross P&L (per leg):** Read `daily_total_pnl` from every leg. `NaN` values are preserved. The opening‑day 0.0 P&L (and any pricing inputs) are recorded by the backtester at trade creation, so the Summary no longer prepends a zero on the entry date.
 
-   2. **Aggregation and missing‑data handling:** Apply the `missing_data_mode` semantics defined earlier in this section (`'any'`, `'all'`, `'per_leg'`). In `'all'` mode, P&L on days where any leg of a trade has genuine missing data is zeroed across all legs of that trade — including single‑leg trades — and deferred to the next valid day via cumsum‑drop‑diff, while risk series (`*_ts`) are forward‑filled.
+   2. **Aggregation and missing‑data handling:** Apply the `missing_data_mode` semantics defined earlier in this section (`'allow_partial'`, `'all_or_nothing'`, `'unaggregated'`). In `'all_or_nothing'` mode, a day on which any structure of a trade has genuine missing data reports zero for that trade; each structure's P&L for that day is carried into the next valid day by the cumsum‑drop‑diff, so the trade's total is re‑timed, not reduced. In this mode risk series (`*_ts`) are forward‑filled by `_apply_missing_masks`; under `allow_partial` they are zero‑filled by `get_daily_series`, a separate registered defect. That defect now fires only for **genuine local** gaps: an FX gap is bridged by the carried rate (step 4) and never reaches aggregation as `NaN`.
 
   3. **Cost application:** The `CostModel.compute_costs()` returns a dictionary mapping `leg_id` to a per‑leg daily cost series, each in the leg’s local currency. For each leg in the trade history, the `Summary` uses the leg’s `leg_id` to look up the corresponding cost series and computes its local net P&L as `net_local = gross_local - cost_local` (with missing cost treated as zero).
 
   4. **Base‑currency conversion (if `fx_provider` provided):**  
      If `fx_provider` is not `None`, for each leg whose `currency` differs from `base_currency` (default USD):
-       - The cumulative local P&L series (gross and net) and the local cost series are converted by the **cumulative‑spot method**: `cum_base = (cum_local * factor).ffill()`, then daily values are recovered by differencing. This makes the conversion path‑independent and preserves the true economic P&L.
+       - The cumulative local P&L series (gross and net) and the local cost series are converted by the **cumulative‑spot method**: `cum_base = cum_local × factor_used`, then daily values are recovered by differencing. This makes the conversion path‑independent and preserves the true economic P&L: the second term `cum_local(d‑1) × (f(d) ‑ f(d‑1))` is the FX P&L on the running position.
        - Any **component PnL** series (e.g., `delta_pnl`, `gamma_pnl`) are converted with the same cumulative method.
        - **Risk measures** (e.g., `delta_ts`, `gamma_ts`) are converted by multiplying each day’s value by the day’s spot factor, producing base‑currency greeks that are directly comparable across all legs.
-       - Genuine gaps in the FX factor series are not forward‑filled; the factor retains NaN to preserve diagnostic transparency.  The cumulative product `(cum_local × factor)` is forward‑filled internally to prevent NaN from corrupting subsequent days, then NaN is restored on the missing‑rate days in the daily series via a mask.  The resulting NaN values are processed by the missing‑data mode: `'any'` aggregates them to zero, `'all'` defers the gap day, `'per_leg'` preserves them.  A missing pair file (provider returns `None`) leaves the leg in its local currency with a warning rather than producing an all‑zeros series.
-       - Conversion runs **after** missing‑data handling and cost application have been applied to the local‑currency leg data (steps 2 and 3).  Because FX conversion may introduce new NaN values from missing FX rates, missing‑data handling is applied a second time to the converted base‑currency leg data: in `'all'` mode, `_adjust_for_missing_legs` is called on the base dataset to defer gap days consistently; in `'any'` mode, NaN is handled implicitly by aggregation (`fillna(0.0)`); in `'per_leg'` mode, NaN is preserved by design.
-     The base‑currency series from all legs are then aggregated to form the single portfolio‑level equity curve, attribution tables, and risk summaries. Portfolio‑level reports (`equity_curve`, `metrics`, `drawdown_table`, `hit_ratio`, `periodic_metrics`, `trade_summary`) always consume the base‑currency dataset.
+       - A missing observation in the FX factor series is bridged with the **last known rate** (`factor_used = factor_aligned.ffill()`) *before* conversion: the rate is carried, the converted P&L is not, so a gap day still reports the FX P&L on the running position and the cumulative‑then‑difference method is unchanged. The raw factor (gap intact) is what stays cached in `self._aligned_fx_factors` and what the `fx_<pair>` column reports, so that column is **diagnostic**: on a gap day the total uses the carried rate, and `local × fx_` will not reconcile with that day's converted value. There is no staleness bound, consistent with `reference_price`. An all‑`NaN` factor is treated like a missing pair: warn, leave the structure unconverted. A missing pair file (provider returns `None`) leaves the structure in its local currency with a warning rather than producing an all‑zeros series.
+       - Conversion runs **after** missing‑data handling and cost application have been applied to the local‑currency structure data (steps 2 and 3). The `'all_or_nothing'` masks are computed **once**, from the local rows before any mutation (`_missing_masks`), and applied twice (`_apply_missing_masks`): locally, then to the converted rows with the same dict. The second apply is still needed — a local P&L gap on a live, moving‑rate day produces a base‑currency revaluation of the running position, which must be suppressed on that day rather than reported. Base‑currency rows are shallow copies that share their Series with the local rows, so for them the second apply is a no‑op: a masked day already holds `0.0` and there is nothing left to defer. In `'allow_partial'` mode NaN is handled implicitly by aggregation (`fillna(0.0)`); in `'unaggregated'` mode it is preserved by design.
+     The base‑currency series from all structures are then aggregated to form the single portfolio‑level equity curve, attribution tables, and risk summaries. Portfolio‑level reports (`equity_curve`, `metrics`, `drawdown_table`, `hit_ratio`, `periodic_metrics`, `trade_summary`) always consume the base‑currency dataset.
      The FX spot factor used for each conversion is included in the by‑underlying base‑currency sub‑reports (as an additional column, e.g., `fx_EURUSD`), so that the user can distinguish FX‑driven P&L from underlying‑driven P&L.  The overall portfolio equity curve does not carry FX columns.
      `by_underlying` accepts a `currency` key (`"base"` default, `"local"`, or `"both"`) to emit base‑currency, local‑currency, or dual (suffixed `_local`) per‑underlying sheets.
+
+     An underlying that **spans currencies** is base‑only: the base dataset is already converted per structure, so no single `fx_` column applies and no local report is produced.  Under `currency="local"` such a group raises (`ValueError`); under `"both"` the secondary local pass skips it.  Grouping the two conditions in one place is what keeps a multi‑currency underlying from silently producing a mixed‑currency sheet.
 
      If `fx_provider` is `None`, no cross‑currency aggregation is performed. Local‑currency series are kept separate, and any report that inherently requires a single‑currency portfolio (e.g., `'equity_curve'`, `'metrics'`, `'drawdown_table'`) will either be omitted or produced in a per‑underlying/currency breakdown.
 
@@ -1193,10 +1548,10 @@ summary = Summary(spec)
  - All of this runs on the **already‑saved `trade_history`** — no backtest re‑run is needed. You can change any part of the spec and call `generate()` again immediately.
 
 **Extensibility for future series types**  
-The adjustment logic in `'all'` mode automatically handles any new time‑series fields stored on a leg, based on their naming convention:
+The adjustment logic in `'all_or_nothing'` mode automatically handles any new time‑series fields stored on a leg, based on their naming convention:
 - Series ending in `_pnl` (component P&L) follow the same cumsum‑drop‑diff deferral as gross/cost/net.
-- Series ending in `_ts` (valuation‑data / risk time series) receive a forward‑fill on masked days.
-In `'any'` mode, all series are left raw.
+- Series ending in `_ts` (the risk-measure time series) receive a forward‑fill on masked days.
+In `'allow_partial'` mode this pre-pass does not run.
 No changes to the `Summary` code are required when new decomposition or risk measures are added; only the pricer and backtester need to populate the new fields.
 A planned `cost_data_gaps` report will surface days where cost data was unavailable, complementing the existing warning.
 
@@ -1209,14 +1564,14 @@ A planned `cost_data_gaps` report will surface days where cost data was unavaila
 
 - A `BaseMetricCalculator` ABC and registry (`backtester/metrics_registry.py`) provide pluggable metric calculators for sharpe, max_drawdown, return, return_pct, annualized_return, calmar, and hit_ratio. The shared helper `_compute_metrics_row` is used by `MetricsReport` and `PeriodicMetricsReport`. Capital‑dependent metrics (annualized_return, return_pct, max_drawdown_pct) are automatically excluded when no capital is set.
 - A `BaseReport` ABC and registry (`backtester/reports/`) provide pluggable report classes for each standard report: equity_curve, trade_summary, metrics, periodic_metrics, hit_ratio, drawdown_table, and by_underlying. The `REPORTS` dict in `__init__.py` maps string names to concrete report classes.
-- The `Summary` class owns only the shared state (leg data, trading days, capital, missing‑data mode) and exposes public caching helpers (`get_daily_series`, `get_cumulative_series`, `get_trade_totals`) to all registered reports. It dispatches report generation through the `REPORTS` registry with no hard‑coded `_build_*` methods.
+- The `Summary` class owns only the shared state (structure data, trading days, capital, missing‑data mode) and exposes public caching helpers (`get_daily_series`, `get_cumulative_series`, `get_trade_totals`) to all registered reports. It dispatches report generation through the `REPORTS` registry with no hard‑coded `_build_*` methods.
 - Adding a new metric or report requires only a new class and a registry entry; the `Summary`'s dispatch code never changes.
 
 ### 3.11 Data Extractor
 
 The `DataExtractor` class provides a flexible, lightweight pipeline for extracting raw data from the `trade_history`. It performs **no** aggregation, grouping, metric computation, or cost application. It simply returns the exact attributes you request, leaving all further processing to you.
 
-> **Phase status:** The `DataExtractor` is specified for Phase 2+ and is not part of the completed Phase 1 build (`data_extractor.py` is not yet created). The API and examples below define the intended design.
+> **Phase status:** The `DataExtractor` is specified for Phase 2+ and is not part of the completed Phase 1 build (`data_extractor.py` is not yet created). The API and examples below define the intended design. One of the two deferred inspection surfaces, with `trade_breakdown` (§3.10): until one lands, leg- and structure-level drill-down is a manual walk over `BacktestResult.trade_history`, and `missing_data_mode='unaggregated'` is the only structure-level daily matrix — and not a substitute.
 
 **Extractor specification:**
 
@@ -1234,7 +1589,14 @@ The `spec` dictionary contains:
   - **Parent attributes via dot‑notation** – when the granularity is `'leg'`, attributes of the parent `Structure` or `Trade` are accessible using paths like `'structure.tags'`, `'structure.entry_date'`, `'trade.entry_date'`, `'trade.tags'`, etc. The special identifiers `'trade_id'` and `'structure_id'` are always available as shorthand for `'trade.trade_id'` and `'structure.structure_id'`.
   - Convenience derived fields: `'underlying'` (the underlying ticker derived from the contract’s `params`), `'asset_class'`, `'strike'`, `'expiry'`, etc.
   - Time‑series fields: `'daily_total_pnl'`, `'delta_ts'`, `'gamma_ts'`, etc.
-  - **Structure event logs** – at `'structure'` granularity, the derived attribute `'event_log_flat'` returns a DataFrame where each row is a single event. Columns include `structure_id`, `trade_id`, and all fields from the event dictionary (`event_type`, `date`, `leg_size_changes`, `cost_exposures`, `cost_free`).
+  - **Execution history** – the per‑structure event log this section
+    originally specified (`'event_log_flat'`) no longer exists.  The equivalent
+    facts are now the execution‑log records keyed by the structure through
+    `OrderMapping`: each row would be one order/fill (`structure_id`, `trade_id`,
+    `date`, `side`, signed size, price, completed contract).  `DataExtractor`
+    itself is **unbuilt**; the plan is to source this attribute from
+    `BacktestResult.execution_log` + `BacktestResult.order_mapping` when it is
+    built.
 
 **Output format:**
 
@@ -1405,12 +1767,13 @@ The framework supports decomposing daily PnL into user‑specified risk factors 
       def compute_component_pnl(
           self,
           leg_state: LegState,
-          prev_valuation_data: dict[str, float],
-          current_valuation_data: dict[str, float],
+          prev_risk_measures: dict[str, float],
+          current_pricing_inputs: dict[str, float],
           risk_measures: list[str]
       ) -> dict[str, float]:
           """
-          Given yesterday’s and today’s building‑block data (e.g., greeks, curve‑specific prices),
+          Given yesterday’s risk measures (the greeks the daily P&L is attributed with) and
+          today’s pricing inputs (raw observations and counterfactual valuations, §3.6),
           compute the daily component P&L for each requested measure.
           Returns a dict mapping the same keys to the P&L values.
           """
@@ -1420,9 +1783,11 @@ The framework supports decomposing daily PnL into user‑specified risk factors 
 **Integration with the backtester:**
 - The `AssetClassConfig` contains an optional `pnl_calculator` field. When a strategy requires decomposition, the user supplies the appropriate calculator for that asset class.
 - During the daily PnL step (step 1), the backtester:
-  1. Fetches `valuation_data` from the pricer for the current date T and retrieves the stored T‑1 data from the leg.
-  2. Calls `pnl_calculator.compute_component_pnl(leg_state, prev_data, curr_data, risk_measures)`.
+  1. Fetches the risk measures from the pricer for the current date T and retrieves the stored T‑1 values from the leg.
+  2. Calls `pnl_calculator.compute_component_pnl(leg_state, prev_risk_measures, current_pricing_inputs, risk_measures)`.
   3. Appends the returned values to the leg’s component PnL lists.
+
+  The counterfactual valuations are read from `pricing_inputs` (§3.6); the previous mark is captured before this day's mark overwrites `current_price`. The exact signature is settled when this path is built.
 - This entirely decouples the backtester from the asset‑specific math, so new asset classes can be added with zero changes to the backtester loop.
 
 **Extensibility:**
@@ -1431,117 +1796,108 @@ The framework supports decomposing daily PnL into user‑specified risk factors 
 
 ### 3.13 Cost Model (transaction cost handling)
 
-Transaction costs are fully decoupled from the backtester’s daily P&L loop.  
-Cost-relevant events are recorded at the **structure** level by the **execution-side** commit phase (Task 5b‑1): the `write_cost_exposures` writer (`backtester/execution.py`) computes the per‑unit exposures for a **filled** structure, and each `StrategyStructure` logs events (open, partial add, partial/full unwind, roll) together with those exposures.  A blocked order writes no cost event.  
-A separate `CostModel` object converts those structure‑level events into a cost time series during the summary phase, delegating asset‑specific cost arithmetic to a per‑asset‑class `BaseCostCalculator`.
+Transaction costs are fully decoupled from the backtester’s daily P&L loop and
+are **derived from the execution log**, not from a per‑structure event log
+(the cost/execution restructure removed `StrategyStructure.event_log`,
+`cost_exposures`, and `write_cost_exposures`).
+
+**Inputs.**  The `CostModel` reads
+
+- `BacktestResult.execution_log` — one `ExecutionGroupRecord` per order group,
+  each **embedding** the group it is about, so the group's `orders` and
+  per‑order `fills` travel with it (each `LegFill` has the completed
+  `Contract`, the signed size and the execution price); and
+- `BacktestResult.order_mapping` — the frozen sidecar giving
+  `structure_id = mapping.structure_for_order(order_id)` and the
+  `action_group_id ↔ order_group_id` pair.
+
+Everything the cost model needs is therefore already on the log; nothing is
+re‑resolved or re‑priced, and the backtester performs no cost arithmetic.
+
+**`CostModel.compute_costs(records, mapping) -> dict[structure_id, pd.Series]`**
+
+```python
+for record in records:                    # one per order group
+    if record.outcome is not FILLED:      # BLOCKED groups cost nothing
+        continue
+    for order in record.order_group.orders:
+        contract    = order.legs[0].contract
+        calculator  = calculators.get(              # unknown -> skipped
+            (contract.asset_class, contract.instrument)
+        )
+        fills       = record.fills[order.order_id]   # empty -> skipped
+        structure   = mapping.structure_for_order(order.order_id)  # None -> skipped
+        cost        = calculator.compute_cost(order.order_id, fills, data_feed)
+        accumulate cost[record.date] under `structure`
+# return {structure_id: pd.Series(date -> cost).sort_index()}
+```
+
+**`BaseCostCalculator.compute_cost(order_id, fills, data_feed=None) -> float`**
+receives the order's `LegFill` tuple and returns the cost in the leg’s local
+currency.  Costs are keyed by **structure**, so the `Summary` subtracts the
+structure's cost series from its gross P&L.
 
 **Key design properties:**
-- **Costs can be changed without re‑running the backtest.**  
-  The backtest produces gross P&L and an event log per structure. Changing cost assumptions only requires re‑computing the cost series from those logs.
-- **Cost granularity matches the structure.**  
-  Costs are incurred at the structure level – i.e., at trade entry, rolls, and each unwind event. Partial unwinds incur proportional costs.
-- **Per‑unit metrics × per‑leg size delta = transacted exposure.**  
-  The event log stores **per‑unit** risk metrics (e.g., `notional_per_unit`, `vega_per_contract`) alongside `leg_size_changes` (a `leg_id` → per‑leg delta map). The cost calculator multiplies each per‑unit metric by the leg‑specific delta — not the structure‑level total — ensuring partial unwinds are charged correctly (50% unwind charges 50% of the exposure).  
-- **Cost calculators are asset‑class‑specific.**  
-  For options, cost may be a function of total vega; for equities/futures, a function of notional; for interest rate swaps, a function of dv01. Each calculator knows the formula for its asset class.
-- **Extensible from fixed to dynamic models.**  
-  Phase 1 uses a simple fixed‑bps model via `EquityCostCalculator`.  
-  Future phases can implement cost as a function of time, size, and market conditions (including optional `DataFeed` access), without any changes to the backtester or trade classes.
+- **Costs can be changed without re‑running the backtest.**  The run produces
+  gross P&L, the execution log and the mapping; changing cost assumptions only
+  re‑computes the cost series.
+- **Cost granularity matches the structure.**  Costs are incurred at trade
+  entry, rolls, and each unwind, and are aggregated per structure per day.
+- **Notional from the fill, not from stored per‑unit metrics.**  A calculator
+  reads `fill.price` and `fill.signed_size` directly.  `pricer.compute_cost_exposure`
+  is still available as a pricer capability but is **not** called by the
+  framework and its result is never stored.
+- **`compute_cost_exposure` is untyped.**  It returns a raw
+  `dict[str, float] | None` (`{"notional_per_unit": …}`,
+  `{"vega_per_contract": …}`), so a calculator that reads it gets no static
+  guarantee a key exists.  *Future (finding 2.1):* a `CostExposure` `TypedDict`
+  makes the per-unit metric names explicit; it changes no runtime behaviour, so
+  it can land the moment a calculator first consumes the capability.
+- **Cost calculators are keyed by `(asset_class, instrument)`** -- the same key
+  shape the dispatcher uses, so the calculator is selected by both the broad
+  class and the specific instrument.  Equity spot: a fixed bps on notional;
+  options: e.g. a function of vega; swaps: e.g. a function of dv01.  An unknown
+  tuple is skipped (that order costs nothing).  Because the key comes from the
+  order's first leg, a combination quoted as one package would need the
+  calculator chosen by structure composition — see the §3.7.1 deferral.
+- **Extensible from fixed to dynamic models.**  A calculator may take the
+  optional `data_feed` for time/size/market‑dependent cost without any change
+  to the backtester or trade classes.
 
-**`BaseCostCalculator` (abstract):**
+**Phase 1 default — `EquityCostCalculator`**
 
-```python
-class BaseCostCalculator(ABC):
-    @abstractmethod
-    def compute_cost(self, leg_id: str, event: dict,
-                     data_feed: DataFeed | None = None) -> float:
-        """
-        Return the cost in the leg's local currency for a single event.
-
-        The event dict contains:
-          - "date": str
-          - "event_type": str
-          - "leg_size_changes": dict[str, float]  # leg_id -> per-leg size delta
-          - "cost_exposures": dict[str, dict]  # leg_id -> per-unit metrics
-          - "cost_free": bool
-
-        The calculator:
-          1. Reads event["cost_exposures"][leg_id] to get the per-unit metrics.
-          2. Multiplies each per-unit metric by event["leg_size_changes"][leg_id]
-             (the leg-specific delta) to obtain the transacted exposure.
-          3. Applies the asset-class cost formula (e.g., bps on notional).
-
-        The event dict is READ-ONLY; calculators must not modify it.
-
-        Cost-free events (event["cost_free"] == True) are skipped by the
-        CostModel before this method is ever called; the calculator does
-        not need to handle that case.
-
-        data_feed is optional and may be None for simple fixed models.
-        """
-```
-
-**`CostModel`:**
-
-```python
-class CostModel:
-    def __init__(self, calculators: dict[str, BaseCostCalculator],
-                 data_feed: DataFeed | None = None):
-        """
-        calculators: mapping from asset_class (str) to BaseCostCalculator
-        data_feed: optional DataFeed for calculators that need market data
-        """
-
-    def compute_costs(self, trades: list[Trade]) -> dict[str, pd.Series]:
-        """
-        Walk every structure in every trade.
-        For each structure, walk its event log.
-        For each cost‑bearing event (cost_free == False):
-          - Find the leg's asset_class (via the structure's leg).
-          - Look up the appropriate BaseCostCalculator.
-          - For each cost‑bearing leg_id in event["cost_exposures"]:
-              Call calculator.compute_cost(leg_id, event, data_feed).
-          - Aggregate costs by date into per‑leg daily pd.Series.
-
-        Returns:
-            A dictionary mapping `leg_id` (str) to a `pd.Series` of daily
-            costs in the leg’s local currency.
-            Legs that never incur a cost are omitted from the returned dict.
-        """
-```
-
-**Phase 1 default:**
-
-`EquityCostCalculator`:
 ```python
 class EquityCostCalculator(BaseCostCalculator):
-    """Charges a constant bps fee on transacted notional."""
     def __init__(self, bps: float):
         self._bps = bps
 
-    def compute_cost(self, leg_id: str, event: dict,
-                     data_feed: DataFeed | None = None) -> float:
-        per_unit = event["cost_exposures"][leg_id]
-        notional_per_unit = per_unit["notional_per_unit"]
-        transacted_notional = notional_per_unit * event["leg_size_changes"][leg_id]
-        return transacted_notional * self._bps / 10000.0
+    def compute_cost(self, order_id, fills, data_feed=None) -> float:
+        notional = sum(abs(f.price * f.signed_size) for f in fills)
+        return notional * self._bps / 10000.0
 ```
+
+The `abs()` makes cost a positive charge on both opens and closes, for longs and
+shorts alike.  For the long‑only reference example it is numerically identical
+to the previous model (the old `leg_size_changes` on a close were already
+positive magnitudes); it corrects a latent short‑side sign bug that the example
+never exercises.
 
 Usage:
 ```python
-calculators = {"equity": EquityCostCalculator(bps=2.0)}
-cost_model = CostModel(calculators)
-costs = cost_model.compute_costs(trade_history)
+calculator = EquityCostCalculator(bps=2.0)
+cost_model = CostModel({("equity", "spot"): calculator})
+costs = cost_model.compute_costs(result.execution_log, result.order_mapping)
+# costs: {structure_id: pd.Series}
 ```
 
-No functionality is lost. To add a new asset class (e.g., equity options), write an `EquityOptionCostCalculator` implementing `compute_cost` with vega‑based pricing, and register it under `"equity_option"` in the calculators dict. No core backtester, Trade, StrategyStructure, Summary, or CostModel code changes.
+Derivative cost models (vega/dv01) are out of scope.
 
 ### 3.14 Persistence of Backtest Results
 
 - After the backtest completes, the entire `trade_history` list (together with any `CostModel` and `Summary` outputs) can be **serialized to disk** (e.g., via `pickle`, `joblib`, or custom JSON/Parquet writers).
 - This saved state is completely independent of the backtester, pricers, and data providers. It contains:
   - Every trade, structure, and leg with full daily P&L, risk, and component breakdowns.
-  - All cost event logs.
+  - Both logs' records (`action_group_log`, `execution_log`) and the `OrderMapping` — the executed facts and the conversion sidecar every cost and summary read is derived from.
   - All user‑defined tags and metadata.
 - Once reloaded, a new `Summary` instance (with a different spec, filters, or FX rates) can be applied to the saved `trade_history` without re‑running the backtest.
 - This enables a workflow where a heavy backtest is executed once, and subsequent analysis, filtering, and reporting are performed interactively or at a later time, without duplicating computation.
@@ -1551,30 +1907,48 @@ No functionality is lost. To add a new asset class (e.g., equity options), write
 Backtester
 ├── active_trades: list[Trade]
 ├── trade_history: list[Trade]
-├── action_group_log: ActionGroupLog  (append-only; action_group_id -> action_ids)
-└── execution_log: ExecutionLog    (write-once; one record per outcome)
+├── action_group_log: ActionGroupLog       (append-only; each action carries its action_id)
+├── execution_log: ExecutionGroupLog       (append-only; one record per order group, group embedded)
+├── order_mapping_builder: OrderMappingBuilder   (mutable during a run)
+└── order_mapping: OrderMapping            (frozen at end of run)
 
 Daily flow
 signal (T-1 DataView)
-  -> ActionGroup[]  -> ActionGroupLog.append_many  (stamps id + emission_date)
-  -> OrderAssembly.build_order_groups (synthesis rule chain, empty by default)
-       -> tuple[OrderGroup, ...] { order_group_id, orders: Order[] }  (1 per group)
-  -> for each (record, OrderGroup):  ExecutionBackend.execute_group
-       -> ExecutionLog.append per order -> commit on all FILLED
-       record facts: order_ids, order_outcomes, group_note
+  -> ActionGroup[]  -> ActionGroupLog.append_many  (stamps group id, emission_date,
+                                                    one action_id per action)
+  -> Synthesis.run (rules may only add; each new group is stamped by the log)
+  -> build_order_groups (pure conversion, one OrderGroup per record)
+       conversion: ContractSpec -> Contract (T-1); OrderLeg(side, qty, contract)
+                   ownership edges + group pair -> OrderMappingBuilder
+       -> tuple[OrderGroup, ...] { order_group_id, orders: Order[] }
+  -> for each (action_record, OrderGroup):  ExecutionBackend.execute_group
+       complete_contract -> price -> LegFill(contract, signed_size, price)
+       -> ExecutionGroupRecord (embeds the OrderGroup) -> ExecutionGroupLog.append
+       -> action_record.finalize(outcome, per_action_fill_status)
+       -> commit on FILLED, reading the action record + OrderMapping only
+
+BacktestResult
+├── trade_history, trading_days, active_trades, last_processed_date
+├── execution_log: tuple[ExecutionGroupRecord, ...]
+├── action_group_log: tuple[ActionGroupRecord, ...]
+└── order_mapping: OrderMapping
 
 Trade
 ├── active_structures: list[StrategyStructure]
 └── structure_history: list[StrategyStructure]
 
 StrategyStructure
-├── legs: list[LegState]
-└── event_log: list[CostEvent]
+└── legs: list[LegState]
+    (no event log; execution facts live on the execution log + OrderMapping)
 
 LegState (mutable)             Contract (frozen)
-├── per‑leg PnL, risk          └── immutable instrument identity
-└── ref → Contract                 (+ calendar metadata)
+├── per‑leg PnL, risk          └── resolved identity (ticker, asset_class,
+└── ref → Contract                 multiplier, currency, params)
 ```
+
+Cost (§3.13): `CostModel.compute_costs(result.execution_log,
+result.order_mapping) -> {structure_id: daily Series}`; `Summary` subtracts the
+structure cost from its gross P&L.
 
 ## 4. Validation framework (to be built after core backtester)
 
@@ -1624,7 +1998,7 @@ LegState (mutable)             Contract (frozen)
       - **Point‑in‑time (PIT) vintage** – the specific vintage date of the data used (e.g., `'2024-06-15'`). If PIT data was not available and the final revised series was used as a proxy, this is explicitly recorded as `"final_revised"`, and the resulting look‑ahead bias is accepted for extension comparisons.
     - The `CostModel` definition (or the exact cost parameters, so the same net P&L can be reproduced).
     - Any random seeds or other non‑signal state necessary for deterministic replay.
-    Signal internal state (e.g., a moving average window, an “in‑position” flag) is **not** serialized separately; it is reconstructed by the signal from the initial `PortfolioState` and market data at the start of the extension run.
+    Signal internal state (e.g., a moving average window, an “in‑position” flag) is **not** serialized separately; it is reconstructed by the signal from the initial `PositionBook` and market data at the start of the extension run.
   - **Optional CPCV `trade_history` set:** if Combinatorial Purged Cross‑Validation was performed, the additional OOS trade histories from alternative training‑window lengths are also stored. CPCV paths cannot be generated later without re‑running the backtest with different training windows, so they must be saved at the time of the CPCV run. They are not required for DSR and may be discarded when no longer needed for risk analysis.
   - **Classification metadata:**
     - Strategy name, parameters, tags, date tested.
@@ -1686,14 +2060,14 @@ Build the following in order, each tested before moving on:
 1. **Contract & LegState** – `Contract` is a frozen dataclass for
    static instrument identity; `LegState` is a mutable dataclass holding
    `params`, P&L lists (`daily_total_pnl`, `current_price`,
-   `current_size`, `entry_price`), valuation-data, and `pricing_inputs`.
+   `current_size`, `entry_price`), risk measures, and `pricing_inputs`.
 2. **DataFeed and CsvBackend** – the `DataFeed` class with `get_value()` and `get_series()` methods, and a `CsvBackend` that reads a CSV of daily adjusted close prices. Also includes a thin `EquityPriceProvider` that wraps the `DataFeed` and exposes `get_price(ticker, date)`. The backtester and pricers depend only on the `DataFeed` interface; the backend is swappable.
-3. **EquityPricer** – implements `price()`, `valuation_data()` (empty for equities), `resolve_instrument()` (pass‑through for equities), and `pricing_inputs()` (returns an empty dict).
-4. **StrategyStructure** – a standalone class with `legs` (list of `LegState`, always one leg in Phase 1), an event log for cost, and lifecycle methods `open(date)`, `unwind(date, fraction=1.0)`, and `roll(new_structure, date)` (stubbed – raises `NotImplementedError` in Phase 1). Building this as a real class from day one avoids any refactoring of `Trade`, the backtester, or signals when multi‑leg support is added later.
-5. **Trade** – with `active_structures` / `structure_history`, lifecycle methods (`add_structure`, `unwind_structure`), tags, and cost‑event recording. In Phase 1 every trade contains exactly one structure with one leg. `roll_structure` may be implemented as a stub; it is not exercised by the SMA example.
+3. **EquityPricer** – implements `price()`, `risk_measures()` (empty for equities), `resolve_instrument()` (pass‑through for equities), and `pricing_inputs()` (returns an empty dict).
+4. **StrategyStructure** – a standalone class with `legs` (list of `LegState`, always one leg in Phase 1) and lifecycle methods `open(date)`, `unwind(date, fraction=1.0)`. *(Phase-1 as-built text, superseded: sizes now change only through `apply_deltas` — see §3.2.)* Roll is not a lifecycle method; when it lands (planned) it is a synthesis rule — see §3.8. Building this as a real class from day one avoids any refactoring of `Trade`, the backtester, or signals when multi‑leg support is added later.
+5. **Trade** – with `active_structures` / `structure_history`, lifecycle methods (`add_structure`, `unwind_structure`), and tags. *(Phase-1 as-built text, superseded: `unwind_structure` is now `apply_deltas` — see §3.3.)* In Phase 1 every trade contains exactly one structure with one leg. Roll is not a `Trade` lifecycle method either — see §3.8.
 6. **CostModel** – `CostModel` with `EquityCostCalculator` that charges a constant bps fee on notional, applied at each structure event. Returns a dictionary of **per‑leg daily cost series** (in the leg’s local currency), matching the `Summary`’s expected interface (Section 3.13).
 7. **BaseSignal** and **SMACrossoverSignal** – signal returns `TargetTrade` dictionaries with `NEW` / `UNWIND` actions; one‑day lag handled internally. *(Phase‑1 as-built text, superseded in Task 5a — see Phase 2 above: signals now return `ActionGroup`s and the `DataView` handles the lag. Left as the historical Phase‑1 record.)*
-8. **Backtester** – full daily loop with P&L computation, instrument resolution, data‑availability checks, and order execution (`NEW` and `UNWIND`). `ROLL` handling can be stubbed; it is not required for the SMA example. *(Phase‑1 as-built text; the data‑availability check later moved into the execution seam — see Phase 2.)*
+8. **Backtester** – full daily loop with P&L computation, instrument resolution, data‑availability checks, and order execution (`NEW` and `UNWIND`). Roll is not an action type; when it lands (planned) it is a synthesis rule — see §3.8. *(Phase‑1 as-built text; the data‑availability check later moved into the execution seam — see Phase 2.)*
 9. **Summary** – accepts `SummarySpec`, produces standard reports (equity curve, trade summary, metrics, hit ratio, drawdown table), and calls `CostModel.compute_costs()`.
 10. **Example script** – `examples/sma_crossover_example.py` that:
     - Loads a CSV of SPY daily data (date, close) from a local file.
@@ -1705,15 +2079,17 @@ Build the following in order, each tested before moving on:
 ### Phase 2: Validation
 
 **Order pipeline (Task 5) — as built and split across three steps.**
-1. **Task 5a (done; schema restructured since):** the signal action-group interface (`BaseSignal.generate_action_groups`), the T-1-clamped `DataView`, the append-only `ActionGroupLog` with the `action_group_id -> action_ids` chain, `PositionBooks`, and the pass-through **order assembly** stage (`OrderAssembly`; `action_group_to_order_group` materializes `Order` objects). Breaking: `generate_signals` and the `requires_*` flags are gone; signals return `list[ActionGroup]`.  (Originating names: `Intent`/`LegIntent`/`StructureIntent`/`WorkingSet`/`IntentLog`/`intent_to_target_trade`; see the Action schema §3.7.)
+1. **Task 5a (done; schema restructured since):** the signal action-group interface (`BaseSignal.generate_action_groups`), the T-1-clamped `DataView`, the append-only `ActionGroupLog` with the `action_group_id -> action_ids` chain, the T-1 position book, and the pass-through **conversion** stage (`action_group_to_order_group` materializes `Order` objects). Breaking: `generate_signals` and the `requires_*` flags are gone; signals return `list[ActionGroup]`.  (Originating names: `Intent`/`LegIntent`/`StructureIntent`/`WorkingSet`/`IntentLog`/`intent_to_target_trade`; see the Action schema §3.7.)
 2. **Task 5b-1 (done):** the **execution seam** (`ExecutionBackend` / `SimulatedExecution` — the backtest/live parity boundary), the write-once **execution log** + `fill_id`, the execution-side cost-exposure writer (`write_cost_exposures`), and trade↔execution linkage. The data-availability pre-check collapses into `SimulatedExecution` blocking; a blocked group has `order_outcomes == (BLOCKED,)` and an execution-log `blocked(DATA_MISSING)`.  `SimulatedExecution` is all-or-nothing by as-built design (no partial fills; live partial-fill handling deferred).
 3. **Task 5b-2 (superseded by Phase C):** the order-side validation stage was
    **removed**.  Calendar gating moved into the signal
    (`BaseSignal.is_tradable`), the engine gained no rejection path, and the
    action-layer disposition taxonomy was deleted.
-   `Contract.trading_calendar_code` / `settlement_calendar_codes` remain
-   (stamped during `resolve_instrument`).  The deferred replacement-lineage
-   readd is registered against the **scaling rule**, its only consumer.
+   **Removed** in Batch A: `Contract.trading_calendar_code` and
+   `Contract.settlement_calendar_codes` (never read after Phase C, never
+   populated; calendars are reference data, §3.5).  The deferred
+   replacement-lineage readd is registered against the **scaling rule**, its
+   only consumer.
 
 **CalendarProvider (Task 4, done):** CSV holiday files, union logic, and the per-code primitives (`trading_days`, `is_valid_day`, `next_valid_day`, `prev_valid_day`). `calendar_ticker` replaced by a required `BacktestConfig.calendar_provider` plus `simulation_calendar_codes`.
 
@@ -1736,10 +2112,21 @@ Build the following in order, each tested before moving on:
 ## 7. Important conventions
 
 - **Signal lag:** Signal output is always based on data up to T‑1, and orders are executed at T close. A signal no longer handles the lag itself: the per-loop-day `DataView` (§3.7) structurally clamps it to `T-1` (`get_price` raises beyond the cutoff, `get_series` end-clamps), and the backtester never delays orders.
-- **Vintage rule (T informs what happened, never what we decided):** The **order side** reads only `≤ T-1` plus advance-known data — signals see the T-1 `DataView`, and the tradability gate reads configured/static data (the ticker → calendar-code map) without resolving or pricing at T. The **execution side** owns `T`: it is the only place that resolves instruments and reads the loop day's prices, and commit-phase cost exposures are computed there. The rule bounds *decisions* by information that was actually available at decision time; T may be used to record what subsequently happened, but never to inform the decision itself. It is why the order side does **no** `resolve_instrument` (§3.8) and why `SimulatedExecution` owns the availability predicate (§3.9).
+- **Vintage rule (T informs what happened, never what we decided):** The **decision side** reads only `≤ T-1` plus advance-known data — signals see the T-1 `DataView`, and the tradability gate reads reference data (the instrument reference row's tradable calendar) without pricing at T. The **execution side** owns `T`: it completes each contract, reads the loop day's prices, and owns the availability predicate (§3.9). **Conversion sits between them:** it *may know* `trade_date=T` for calendar and settlement arithmetic (a `1M` tenor rolls from the trade date), but it *may not read T-live market data*. Any decision-vintage read at conversion (e.g. PIT reference data) takes an explicit `as_of` (T-1) parameter rather than reusing the trade date, so look-ahead cannot hide behind the anchor. The rule bounds *decisions* by information that was actually available at decision time; T may be used to record what subsequently happened, but never to inform the decision itself.
 - **Transaction costs:** Cost events are recorded on `StrategyStructure` objects at every lifecycle event (open, partial add, partial unwind, roll, full close). The `CostModel` converts those events into a daily cost series during the summary phase. Gross and net P&L are always separate.
 - **Contract parameters:** All instrument‑specific fields beyond `ticker`, `asset_class`, `multiplier`, `currency`, and `tags` are stored in the `params` dictionary. The backtester never inspects `params`; only the pricer does.
-- **Instrument resolution:** The leg dictionary built from an `OrderLeg` may omit instrument‑specific parameters (e.g., strike, maturity). The pricer’s `resolve_instrument()` method fills in any missing fields at execution time.
+- **Instrument resolution:** The leg dictionary built from a `ContractSpec` may omit instrument‑specific parameters (e.g., strike, maturity). The pricer’s `resolve_instrument()` resolves the resolvable fields at conversion (`trade_date=T`, §3.6); T‑live terms (e.g. `strike`) are filled in at execution by `complete_contract()`.
+- **Id ownership:** An id lives on the object it names, never in a parallel
+  array — an `Action` carries its own `action_id`, so
+  `ActionGroupRecord.action_ids` is a *derived* view and `actions[i]` cannot
+  drift from its id.  A log entry does one of two jobs: when it **adds** facts
+  of its own (`outcome`, `per_action_fill_status`), it **embeds** its subject —
+  `ActionGroupRecord` embeds its `ActionGroup`; when it adds **nothing**, it
+  **is** that type and the log stores the object it was handed —
+  `ExecutionGroupLog.append` stores the `ExecutionGroupRecord` and returns the
+  same object.  Leaves carry no id: `OrderLeg` and `LegSpec` are addressed
+  positionally.  A new field on an existing schema goes **last**, so positional
+  construction keeps its meaning (`Action.action_id`).
 - **P&L is always return‑centric:** The LegState stores daily P&L changes, not cumulative balances. Cumulative P&L, realized/unrealized splits, and other derived metrics are computed on‑the‑fly by the Summary.
 - **Cost and FX are post‑processing:** The backtester never computes costs or converts currencies. Both are handled externally by the `CostModel` and the Summary (or the user), allowing assumptions to be changed without re‑running the simulation.
 - **Missing data:** Data providers forward‑fill short gaps (≤ configurable limit). For longer gaps, the pricer returns `None`, the backtester records `NaN` in the leg’s P&L, but `current_price` is not updated, preserving cumulative P&L integrity.
@@ -1755,31 +2142,50 @@ Build the following in order, each tested before moving on:
 
 ### 8.1 The DataFeed Abstraction (current state and future)
 
-The framework uses a **DataFeed** class from Phase 1—a single, concrete class that sits between the research engine and any physical storage. Internally, it delegates to a swappable **backend** object. The initial backend is a `CsvBackend` that reads daily adjusted close prices from CSV files.
+The framework uses a **DataFeed** class from Phase 1—a single, concrete class that sits between the research engine and any physical storage. Internally, it delegates to a swappable, **raw** **backend** object. The initial backend is a `CsvBackend` that reads daily adjusted close prices from CSV files. **The backend is raw; `DataFeed` is calendar-clean.** The backend returns stored rows and reference metadata verbatim; `DataFeed` fetches raw rows, applies the series' data calendar, and returns the masked, reindexed series.
 ```python
 class DataFeed:
     def __init__(self, backend):
         self._backend = backend
 
     def get_value(self, dataset: str, date: str, ticker: str = None, **params) -> float:
-        return self._backend.get_value(dataset, date, ticker, **params)
+        # guards -> get_series_calendar -> calendar check (unless "all")
+        # -> get_raw_series -> None/float
+        ...
 
     def get_series(self, dataset: str, start: str | None, end: str | None, ticker: str = None, **params) -> pd.Series:
-        return self._backend.get_series(dataset, start, end, ticker, **params)
+        # guards -> get_series_calendar -> get_raw_series
+        # -> anchor one-sided bounds -> generate valid days -> raw.reindex(...)
+        ...
+
+    def get_latest_observation(self, dataset: str, cutoff: str, ticker: str | None, **params) -> tuple[float | None, str | None]:
+        # guards -> get_series_calendar -> get_raw_series
+        # -> sort only if unsorted -> searchsorted(cutoff, "right")
+        # -> backward walk skipping calendar-invalid days and NaN
+        ...
 
     def get_holiday_dates(self, code: str) -> frozenset[str]:
         return self._backend.get_holiday_dates(code)
+
+    def get_series_calendar(self, ticker: str) -> str:
+        return self._backend.get_series_calendar(ticker)
+
+    def get_instrument_metadata(self, ticker: str) -> dict:
+        return self._backend.get_instrument_metadata(ticker)
 ```
 **Key features:**
 - `dataset` is a logical name (e.g., `eod_prices`, `spx_vol_surface`, `trump_likes_24h`).
-- The backend protocol requires `get_value`, `get_series`, **and** `get_holiday_dates`; any object implementing those can serve as a backend.
+- The backend protocol requires `get_raw_series`, `get_holiday_dates`, **and** the two reference‑data methods `get_series_calendar` / `get_instrument_metadata`; any object implementing those can serve as a backend. `get_value` / `get_series` / `get_latest_observation` are **not** backend methods — they are the calendar-clean public contract implemented by `DataFeed`.
 - `get_holiday_dates(code)` returns the full holiday set for a calendar code as an immutable `frozenset[str]` of `YYYY-MM-DD` dates. It is a **dedicated contract method rather than an overload of `get_series(dataset="holidays", ticker=code)`**: overloading `ticker` would make that parameter mean "instrument" in one dataset and "calendar code" in another, and the set‑return shape does not match `get_series`'s `pd.Series`‑return shape — a caller could not tell which it was getting without knowing the dataset. The overload alternative was considered and rejected.
-- **The contract asymmetry is deliberate.** `get_value` / `get_series` return `None` / an empty series for an unknown ticker: a missing price is a normal market condition that degrades gracefully into the NaN mechanics (§3.4, §3.9). `get_holiday_dates` **raises** `FileNotFoundError` for an unknown code, because calendar codes are configuration identifiers — a typo is an operator error, not a data condition, and must fail loudly rather than silently produce a business‑days calendar.
-- `start=None` / `end=None` in `get_series` requests the full available series for that ticker; both `None` returns the entire cached series.
+- **The contract asymmetry is deliberate.** `get_holiday_dates` **raises** `FileNotFoundError` for an unknown code, because calendar codes are configuration identifiers — a typo is an operator error, not a data condition. Likewise `get_value` / `get_series` now **raise** `FileNotFoundError` for a ticker with no `series_meta.csv` row: the series calendar is reference data, and an unmapped ticker is a configuration error, not a missing price. A *mapped* ticker whose CSV is missing still degrades gracefully (`None` / empty series) into the NaN mechanics (§3.4, §3.9).
+- **The backend is raw; `DataFeed` is calendar‑clean.** `CsvBackend.get_raw_series` returns every stored row verbatim (no masking, no reindexing). `DataFeed.get_value` masks a calendar‑invalid day (returns `None` even when raw has a row) and `DataFeed.get_series` reindexes to the calendar‑valid days in range (`NaN` where no observation). Keeping orchestration in the feed is what lets a future `SqlBackend` stay a dumb storage adapter without duplicating calendar logic. `"all"` short‑circuits in‑code (24/7, no file); `WEEKDAY` is a committed file‑backed business‑day placeholder (§3.5).
+- **Point lookups do not build the dense series.** `get_latest_observation(dataset, cutoff, ticker)` returns `(price, date)` for the most recent actual observation at or before `cutoff`, walking the raw rows backwards under the same calendar masking as `get_series`. It exists because the sizing path (`reference_price` / `reference_price_date` / `get_price(as_of=None)`) needs one observation, not a 6,000‑row `pd.date_range` + `reindex`; `get_series` remains the dense contract for windowed reads. Duplicate dates: the walk returns the later row rather than raising as `reindex` would — a deliberate robustness choice, documented on the method.
+- `start=None` / `end=None` in `get_series` requests the series anchored to the raw index's own start / end; both `None` returns the full calendar‑valid series. One‑sided bounds are supported (never raised).
 - The `DataFeed` is the **only** piece of code that knows whether data lives in a CSV, a SQLite database, a PostgreSQL cluster, or a Bloomberg session.
 - It can be configured to select between multiple sources (`source='bloomberg'` vs `'refinitiv'`) and observation times (`observation_time='ny_close'`), enabling point‑in‑time backtests and vendor‑robustness checks.
 - New methods (e.g., for point‑in‑time data) can be added to the `DataFeed` class without affecting existing consumers.
 - **Calendar data via the same contract:** `get_holiday_dates` is the third dataset‑shaped method, which keeps §8.4's "served from the CSV phase onward" true and means the SQL migration replaces one backend rather than two storage paths.
+- **Reference data via the same contract.** `get_series_calendar(ticker)` returns the series' data calendar code and `get_instrument_metadata(class_ticker)` returns `{underlying, asset_class, instrument, currency, multiplier, tradable_calendar}` (the `ClassTicker` is the lookup key and is not included). Both read reference CSVs at the backend base dir — `series_meta.csv` (`ticker,calendar`) and `instruments.csv` (`class_ticker,underlying,asset_class,instrument,currency,multiplier,tradable_calendar`) — cached once per backend instance, with class-ticker uniqueness asserted at load. Both **raise** `FileNotFoundError` for a missing row: reference data is a configuration identifier, not a ticker to degrade on. Example rows live under `market_data/` and test fixtures under `tests/test_data/`.
 
 In Phase 2, an `SqlBackend` will be written, and the system will switch from CSV to SQL by changing a single constructor argument—no backtester, pricer, or signal code will change.
 
@@ -1885,7 +2291,7 @@ This research framework is one of four pillars that together form a complete sys
 | Pillar | Purpose | Key interfaces |
 |--------|---------|----------------|
 | **Data** | Ingestion, cleaning, storage, and serving of market and alternative data. | Produces clean, timestamped, multi‑source data consumed by the `DataFeed`. |
-| **Research** | Strategy simulation, validation, and analysis. *(This project.)* | Consumes cleaned data; produces `ActionGroup`s (the strategy layer's output), `PortfolioState` snapshots (for risk), and `trade_history` (for analysis). The legacy `TargetTrade` order dict is internal to the research engine's synthesis/execution seam, not the strategy layer's boundary. |
+| **Research** | Strategy simulation, validation, and analysis. *(This project.)* | Consumes cleaned data; produces `ActionGroup`s (the strategy layer's output), `PositionBook` snapshots (for risk), and `trade_history` (for analysis). The legacy `TargetTrade` order dict is internal to the research engine's synthesis/execution seam, not the strategy layer's boundary. |
 | **Execution** | Order management, broker connectivity, and fill reconciliation. | Consumes the orders the research engine's synthesis/execution seam produces (internal `TargetTrade` dicts today); produces execution reports. |
 | **Risk & Margin** | Real‑time risk monitoring, margin calculations, funding and cash‑flow modelling. | Consumes position, greek, and P&L data from the research engine and execution reports. |
 
@@ -1916,7 +2322,7 @@ This architectural continuity—from backtest to OMS to lifecycle monitoring—e
 |---|---|---|
 | P-1 | **Intent / Execution separation** | The strategy layer records *what it wants* (`StrategyPortfolioState`). The portfolio layer records *what actually happened* (`ActualPortfolioState`). The gap is captured in `ExecutionRecord`. |
 | P-2 | **Post‑simulation computation** | All strategy backtests run independently first. The Portfolio Layer operates as a post‑processing step. Changing allocation rules, margin assumptions, or cost models **never requires re‑running any strategy backtest**. |
-| P-3 | **No retroactive signal correction** | A strategy's T+1 signal is still generated against its "ideal‑world" state. When the portfolio layer rejects an order, the strategy's `PortfolioState` is **not** modified. The cost of portfolio constraints is quantified via `StrategyContribution.constraint_cost`. |
+| P-3 | **No retroactive signal correction** | A strategy's T+1 signal is still generated against its "ideal‑world" state. When the portfolio layer rejects an order, the strategy's `StrategyPortfolioState` is **not** modified. The cost of portfolio constraints is quantified via `StrategyContribution.constraint_cost`. |
 | P-4 | **Cost on net trades** | When multiple strategies trade the same instrument, transaction costs are computed on the **netted** trade, not on the sum of individual trades. |
 | P-5 | **Signal / capital decoupling** | Strategy signals express target positions as **percentages only**. Absolute capital allocation is handled exclusively by the `PortfolioAllocator`. |
 
@@ -2393,3 +2799,4 @@ Both steps use the **same** `ValidationEngine` with different mode flags.
 | **P3** | `PortfolioAllocator` + `StrategySizer` | Enables capital allocation and position scaling |
 | **P4** | `MarginCalculator` + `CashFlowTracker` | Required before live deployment |
 | **P5** | `BaseExecutionHandler` + `SimulatedExecutionHandler` | Unifies backtest / live interface |
+

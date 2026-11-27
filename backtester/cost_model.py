@@ -1,14 +1,32 @@
+"""Transaction cost: execution-log driven, per structure and per day.
+
+The cost model reads the **execution log** and the **order mapping**: for every
+filled record, every order's fills carry the completed contract, the signed
+size and the execution price.  That is everything a cost calculator needs, so
+the backtester no longer computes or stores cost exposures.
+
+Costs are aggregated per ``structure_id`` (``OrderMapping`` owns the edge) and
+returned as daily local-currency series; ``Summary`` subtracts them from the
+structure's gross P&L.
+
+Calculators are keyed by ``(asset_class, instrument)`` -- the same key shape
+the dispatcher uses (design_notes §3.13).
+"""
+
 from abc import ABC, abstractmethod
 
 import pandas as pd
+
+from backtester.execution import ExecutionOutcome
+from backtester.order_mapping import OrderMapping
 
 
 class BaseCostCalculator(ABC):
     @abstractmethod
     def compute_cost(
         self,
-        leg_id: str,
-        event: dict,
+        order_id: str,
+        fills: tuple,
         data_feed=None,
     ) -> float:
         ...
@@ -17,76 +35,63 @@ class BaseCostCalculator(ABC):
 class CostModel:
     def __init__(
         self,
-        calculators: dict[str, BaseCostCalculator],
+        calculators: dict[tuple[str, str], BaseCostCalculator],
         data_feed=None,
     ):
         self._calculators = calculators
         self._data_feed = data_feed
 
-    def compute_costs(self, trades: list) -> dict[str, pd.Series]:
-        leg_costs: dict[str, dict[str, float]] = {}
+    def compute_costs(
+        self,
+        records: tuple,
+        mapping: OrderMapping,
+    ) -> dict[str, pd.Series]:
+        """Aggregate filled-order costs into per-structure daily series."""
+        structure_costs: dict[str, dict[str, float]] = {}
 
-        for trade in trades:
-            for structure in trade.structure_history:
-                for event in structure.event_log:
-                    if event.get("cost_free", False):
-                        continue
-
-                    cost_exposures = event.get("cost_exposures", {})
-                    if not cost_exposures:
-                        continue
-
-                    for leg_id in cost_exposures:
-                        leg = self._find_leg(structure, leg_id)
-                        if leg is None:
-                            continue
-
-                        asset_class = leg.contract.asset_class
-                        calculator = self._calculators.get(asset_class)
-                        if calculator is None:
-                            continue
-
-                        cost = calculator.compute_cost(
-                            leg_id, event, self._data_feed,
-                        )
-                        date = event["date"]
-
-                        if leg_id not in leg_costs:
-                            leg_costs[leg_id] = {}
-                        leg_costs[leg_id][date] = (
-                            leg_costs[leg_id].get(date, 0.0) + cost
-                        )
+        for record in records:
+            if record.outcome is not ExecutionOutcome.FILLED:
+                continue
+            for order in record.order_group.orders:
+                if not order.legs:
+                    continue
+                asset_class = order.legs[0].contract.asset_class
+                instrument = order.legs[0].contract.instrument
+                calculator = self._calculators.get((asset_class, instrument))
+                if calculator is None:
+                    continue
+                fills = record.fills.get(order.order_id, ())
+                if not fills:
+                    continue
+                structure_id = mapping.structure_for_order(order.order_id)
+                if structure_id is None:
+                    continue
+                cost = calculator.compute_cost(
+                    order.order_id, fills, self._data_feed
+                )
+                bucket = structure_costs.setdefault(structure_id, {})
+                bucket[record.date] = bucket.get(record.date, 0.0) + cost
 
         result: dict[str, pd.Series] = {}
-        for leg_id, date_costs in leg_costs.items():
+        for structure_id, date_costs in structure_costs.items():
             series = pd.Series(date_costs)
             series.index.name = "date"
             series.name = "cost"
-            result[leg_id] = series.sort_index()
-
+            result[structure_id] = series.sort_index()
         return result
-
-    @staticmethod
-    def _find_leg(structure, leg_id: str):
-        for leg in structure.legs:
-            if leg.leg_id == leg_id:
-                return leg
-        return None
 
 
 class EquityCostCalculator(BaseCostCalculator):
+    """Charges a constant bps fee on transacted notional."""
+
     def __init__(self, bps: float):
         self._bps = bps
 
     def compute_cost(
         self,
-        leg_id: str,
-        event: dict,
+        order_id: str,
+        fills: tuple,
         data_feed=None,
     ) -> float:
-        per_unit = event["cost_exposures"][leg_id]
-        notional_per_unit = per_unit["notional_per_unit"]
-        transacted_notional = (
-            notional_per_unit * event["leg_size_changes"][leg_id]
-        )
-        return transacted_notional * self._bps / 10000.0
+        notional = sum(abs(fill.price * fill.signed_size) for fill in fills)
+        return notional * self._bps / 10000.0

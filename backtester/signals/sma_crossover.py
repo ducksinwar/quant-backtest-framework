@@ -11,6 +11,7 @@ from backtester.actions import (
     StructureSpec,
     TradeSpec,
 )
+from backtester.identifiers import ClassTicker, Ticker
 from backtester.signals.base_signal import BaseSignal
 
 
@@ -26,7 +27,9 @@ class SMACrossoverSignal(BaseSignal):
     Entry sizing converts the target notional into **fractional** shares with
     ``notional / price``, where ``price`` is
     :meth:`~backtester.data_view.DataView.reference_price` -- the T-1 reference
-    close (the last observable, calendar-valid close at or before the cutoff).
+    close (the most recent actual observation at or before the cutoff, from the
+    masked series).  The observation date rides the new structure's
+    ``reference_price_date`` via ``DataView.reference_price_date``.
     The signal holds **no market-data feed of its own**: every read goes through
     the ``DataView``.  The existing guards are preserved: a missing or
     non-positive price skips the entry, and a non-positive computed size skips
@@ -44,20 +47,16 @@ class SMACrossoverSignal(BaseSignal):
         long_window: int,
         tickers: list[str],
         notional: float,
-        ticker_currency: dict[str, str] | None = None,
         *,
         calendar_provider=None,
-        ticker_to_calendar_code: dict[str, str] | None = None,
     ):
         super().__init__(
             calendar_provider=calendar_provider,
-            ticker_to_calendar_code=ticker_to_calendar_code,
         )
         self.short_window = short_window
         self.long_window = long_window
         self.tickers = tickers
         self.notional = notional
-        self.ticker_currency = ticker_currency or {}
 
     def generate_action_groups(
         self, data_view, action_group_log, position_book
@@ -81,7 +80,7 @@ class SMACrossoverSignal(BaseSignal):
         self, ticker: str, data_view, position_book
     ) -> ActionGroup | None:
         current_date = data_view.date
-        if not self.is_tradable(current_date, [ticker]):
+        if not self.is_tradable(current_date, [self._class_of(ticker)]):
             return None
         lookback = self.long_window + 100
         lookback_date = (
@@ -107,11 +106,16 @@ class SMACrossoverSignal(BaseSignal):
         if pd.isna(last_short) or pd.isna(last_long):
             return None
 
-        holding = position_book.find_holding(ticker)
+        held = position_book.holdings(ticker)
 
-        if last_short > last_long and holding is None:
+        if last_short > last_long and not held:
             price = data_view.reference_price(ticker)
             if price is None or price <= 0:
+                return None
+            reference_price_date = data_view.reference_price_date(ticker)
+            if reference_price_date is None:
+                # No reference observation means no valid sizing; never emit
+                # with a None reference_price_date as a substitute.
                 return None
             shares = self.notional / price
             if shares <= 0:
@@ -134,6 +138,9 @@ class SMACrossoverSignal(BaseSignal):
                                             size=shares,
                                         ),
                                     ),
+                                    reference_price_date=(
+                                        reference_price_date
+                                    ),
                                 ),
                             ),
                             tags=(
@@ -145,7 +152,13 @@ class SMACrossoverSignal(BaseSignal):
                 ),
             )
 
-        if last_short <= last_long and holding is not None:
+        if last_short <= last_long and held:
+            if len(held) != 1:
+                raise RuntimeError(
+                    f"ticker {ticker!r} has {len(held)} holdings in the T-1 "
+                    f"position book; SMACrossoverSignal assumes one"
+                )
+            holding = held[0]
             # The holding carries both addresses; pass them explicitly so the
             # converter never has to resolve the trade from the book.
             return ActionGroup(
@@ -162,10 +175,19 @@ class SMACrossoverSignal(BaseSignal):
 
         return None
 
+    def _class_of(self, ticker: str) -> ClassTicker:
+        """The configured symbol as a class ticker.
+
+        The single point where class and instance are asserted to coincide:
+        ``instruments.csv`` keys on the tradable product code, and for the
+        spot instruments this signal trades the configured symbol *is* that
+        code.  Futures break the coincidence and will resolve a tenor here.
+        """
+        return ClassTicker(ticker)
+
     def _long_spec(self, ticker: str) -> ContractSpec:
         """The spec a new long leg opens with."""
         return ContractSpec(
-            ticker=ticker,
-            asset_class="equity",
-            currency=self.ticker_currency.get(ticker, "USD"),
+            class_ticker=self._class_of(ticker),
+            ticker=Ticker(ticker),
         )

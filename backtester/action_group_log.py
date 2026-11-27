@@ -6,16 +6,21 @@ record's facts are then written exactly once by ``ActionGroupRecord.finalize``
 facts are visible (see the types-and-ownership block in
 :mod:`backtester.actions`).
 
-Three indices make the *global* lookups cheap: by ``action_group_id`` (the
-primary index), by ``structure_id`` and by ``trade_id``.  Each bucket is
-append-ordered, which is also emission order (the loop emits once per day, in
-day order).  Bucket retrieval is O(1).
+One index makes the *global* lookups cheap: by ``action_group_id`` (the
+primary index).  Records are append-ordered, which is also emission order (the
+loop emits once per day, in day order), and retrieval by id is O(1).  Scope
+lookups -- ``by_structure`` and ``by_trade`` -- are **scans** over the records,
+because a scope has two ways in: an action that names it, and a finalized fill
+map that contains it.  The second is written after the append, so an
+append-time index would be incomplete; a scan needs no update protocol.
 
-**Per-action indexing.**  A record is indexed under **every** action's
-``structure_id`` / ``trade_id``.  Within a single bucket a record appears
-**once**, even if multiple actions reference the same id.  A creation
-ActionGroup (no structure, no trade) appears in the log by ``action_group_id``
-only, with no scope index.
+**Per-scope lookup.**  A record answers a scope lookup when **either** one of
+its actions names the id **or** its finalized ``per_action_fill_status``
+contains it.  A record appears **once**, in emission order, even if several
+actions reference the same id.  A creation ActionGroup (no structure, no
+trade) names neither, so before ``finalize`` it is reachable by
+``action_group_id`` only; afterwards its fill map -- the ids the commit minted
+-- makes it findable.
 
 **No strategy scoping.**  A run has one signal, so no record carries a
 per-strategy identifier and the log has no per-strategy index or view.  The
@@ -38,12 +43,14 @@ from backtester.actions import (
 
 
 class ActionGroupLog:
-    """Append-only record of every emitted ActionGroup, indexed three ways."""
+    """Append-only record of every emitted ActionGroup.
+
+    One id index (:meth:`record_for`) and two scope scans
+    (:meth:`by_structure`, :meth:`by_trade`).
+    """
 
     def __init__(self):
         self._records: list[ActionGroupRecord] = []
-        self._by_structure: dict[str, list[ActionGroupRecord]] = {}
-        self._by_trade: dict[str, list[ActionGroupRecord]] = {}
         self._by_action_group_id: dict[str, ActionGroupRecord] = {}
 
     # --- writing --------------------------------------------------------
@@ -53,11 +60,11 @@ class ActionGroupLog:
     ) -> ActionGroupRecord:
         """Record *group* as emitted on *emission_date* and return its record.
 
-        The log owns the two fields a signal must leave unset: it stamps
-        ``action_group_id`` (``uuid4().hex``) and ``emission_date``, and mints
-        one ``action_id`` per action.  A signal that set either group field is
-        a bug, not a preference, so this raises instead of silently
-        overwriting.
+        The log owns every identifier a signal must leave unset: it stamps
+        ``action_group_id`` (``uuid4().hex``), ``emission_date`` and one
+        ``action_id`` per action, group and actions together in a single
+        ``replace``.  A signal that set any of them is a bug, not a
+        preference, so this raises instead of silently overwriting.
         """
         if group.action_group_id is not None:
             raise ValueError(
@@ -69,6 +76,12 @@ class ActionGroupLog:
                 f"emission_date is assigned by the log at emission, not by "
                 f"the signal (got {group.emission_date!r})"
             )
+        for action in group.actions:
+            if action.action_id is not None:
+                raise ValueError(
+                    f"action_id is assigned by the log at emission, not by "
+                    f"the signal (got {action.action_id!r})"
+                )
         if not isinstance(emission_date, str) or not emission_date:
             raise ValueError(
                 "emission_date must be a non-empty ISO date string"
@@ -78,6 +91,10 @@ class ActionGroupLog:
             group,
             action_group_id=uuid.uuid4().hex,
             emission_date=emission_date,
+            actions=tuple(
+                replace(action, action_id=uuid.uuid4().hex)
+                for action in group.actions
+            ),
         )
         if stamped.action_group_id in self._by_action_group_id:  # pragma: no cover
             raise RuntimeError(
@@ -85,30 +102,9 @@ class ActionGroupLog:
                 f"uuid4 collision"
             )
 
-        record = ActionGroupRecord(
-            action_group=stamped,
-            action_ids=tuple(
-                uuid.uuid4().hex for _ in stamped.actions
-            ),
-        )
+        record = ActionGroupRecord(action_group=stamped)
         self._records.append(record)
         self._by_action_group_id[stamped.action_group_id] = record
-        # Per-action indexing; within a bucket a record appears once even if
-        # several actions reference the same id.
-        structure_ids = {
-            action.structure_id
-            for action in stamped.actions
-            if action.structure_id is not None
-        }
-        trade_ids = {
-            action.trade_id
-            for action in stamped.actions
-            if action.trade_id is not None
-        }
-        for structure_id in structure_ids:
-            self._by_structure.setdefault(structure_id, []).append(record)
-        for trade_id in trade_ids:
-            self._by_trade.setdefault(trade_id, []).append(record)
         return record
 
     def append_many(
@@ -135,14 +131,55 @@ class ActionGroupLog:
         return self._by_action_group_id.get(action_group_id)
 
     def by_structure(self, structure_id: str) -> tuple[ActionGroupRecord, ...]:
-        """Every record naming *structure_id* in any action, in emission order."""
-        return tuple(self._by_structure.get(structure_id, ()))
+        """Every record that addressed or committed to *structure_id*.
+
+        In emission order, each record once.  A record qualifies when one of
+        its actions names the structure **or** its finalized
+        ``per_action_fill_status`` holds the id under any trade -- a creating
+        group names no structure at all, so the fill map is what binds an
+        action to the structure it created.
+
+        O(records) per call; no structure index is kept.  If this ever becomes
+        hot the fix is a cache **inside this log**, never a second record type.
+        """
+        found: list[ActionGroupRecord] = []
+        for record in self._records:
+            addressed = any(
+                action.structure_id == structure_id
+                for action in record.action_group.actions
+            )
+            committed = any(
+                structure_id in structure_fills
+                for per_action in record.per_action_fill_status.values()
+                for structure_fills in per_action.values()
+            )
+            if addressed or committed:
+                found.append(record)
+        return tuple(found)
 
     def by_trade(self, trade_id: str) -> tuple[ActionGroupRecord, ...]:
-        """Every record naming *trade_id* in any action, in emission order.
+        """Every record that addressed or committed to *trade_id*.
 
-        Trade-scoped history for cooldown / scaling rules (e.g. "have I already
-        extended this trade this week").  Only actions that carry a trade index
-        here; a creation group (no trade, no structure) appears in none.
+        In emission order, each record once.  Trade-scoped history for
+        cooldown / scaling rules (e.g. "have I already extended this trade this
+        week").  A record qualifies when one of its actions names the trade
+        **or** its finalized ``per_action_fill_status`` contains it -- a
+        creating group names no trade, so the fill map is what binds an action
+        to the trade it created.
+
+        O(records) per call; no trade index is kept.  If this ever becomes hot
+        the fix is a cache **inside this log**, never a second record type.
         """
-        return tuple(self._by_trade.get(trade_id, ()))
+        found: list[ActionGroupRecord] = []
+        for record in self._records:
+            addressed = any(
+                action.trade_id == trade_id
+                for action in record.action_group.actions
+            )
+            committed = any(
+                trade_id in per_action
+                for per_action in record.per_action_fill_status.values()
+            )
+            if addressed or committed:
+                found.append(record)
+        return tuple(found)

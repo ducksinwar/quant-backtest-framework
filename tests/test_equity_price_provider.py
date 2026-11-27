@@ -28,9 +28,9 @@ class TestEquityPriceProvider:
         price = provider.get_price("SPY", "1980-01-01")
         assert price is None
 
-    def test_get_price_missing_ticker_returns_none(self, provider):
-        price = provider.get_price("NONEXISTENT", "2024-01-02")
-        assert price is None
+    def test_get_price_missing_ticker_raises(self, provider):
+        with pytest.raises(FileNotFoundError, match="series_meta"):
+            provider.get_price("NONEXISTENT", "2024-01-02")
 
     def test_get_price_known_value(self, test_provider):
         price = test_provider.get_price("SPY", "1993-01-29")

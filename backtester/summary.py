@@ -9,9 +9,15 @@ class Summary:
     def __init__(self, spec: dict):
         self._spec = spec
         self._reports_spec = spec.get("reports", {})
-        self._missing_mode = spec.get("missing_data_mode", "any")
+        mode = spec.get("missing_data_mode", "allow_partial")
+        if mode not in {"allow_partial", "all_or_nothing", "unaggregated"}:
+            raise ValueError(
+                f"unknown missing_data_mode {mode!r}; expected "
+                f"'allow_partial', 'all_or_nothing' or 'unaggregated'"
+            )
+        self._missing_mode = mode
         # Cached per generate() run, keyed by f"fx_{local}{base}": the
-        # trading-day-aligned FX factor is reused across legs during
+        # trading-day-aligned FX factor is reused across structures during
         # conversion and exposed for reporting (e.g. the fx_<pair> column).
         self._aligned_fx_factors: dict[str, pd.Series] = {}
         self._capital = None
@@ -29,6 +35,8 @@ class Summary:
         base_currency: str = "USD",
         fx_provider=None,
         capital: float | None = None,
+        execution_log=None,
+        order_mapping=None,
     ) -> dict | None:
         self._trading_days = trading_days
         self._agg_cache: dict[tuple, pd.Series] = {}
@@ -36,26 +44,41 @@ class Summary:
         self._aligned_fx_factors = {}
         self._base_currency = base_currency
         self._capital = capital
-        cost_map = cost_model.compute_costs(trade_history) if cost_model else {}
-
-        leg_data = self._extract_leg_data(trade_history, cost_map, trading_days)
-
-        if self._missing_mode == "all":
-            self._adjust_for_missing_legs(leg_data, trading_days)
-
-        base_leg_data = list(leg_data)
-        if fx_provider is not None:
-            base_leg_data = self._build_base_leg_data(
-                leg_data, base_currency, fx_provider, trading_days
+        if cost_model is not None and (
+            execution_log is None or order_mapping is None
+        ):
+            raise ValueError(
+                "cost_model requires both execution_log and order_mapping"
             )
-            if self._missing_mode == "all":
-                self._adjust_for_missing_legs(base_leg_data, trading_days)
-        self._base_leg_data = base_leg_data
+        cost_map = (
+            cost_model.compute_costs(execution_log, order_mapping)
+            if cost_model else {}
+        )
+
+        structure_data = self._extract_structure_data(
+            trade_history, cost_map, trading_days
+        )
+
+        masks = None
+        if self._missing_mode == "all_or_nothing":
+            masks = self._missing_masks(structure_data, trading_days)
+            self._apply_missing_masks(structure_data, trading_days, masks)
+
+        base_structure_data = list(structure_data)
+        if fx_provider is not None:
+            base_structure_data = self._build_base_structure_data(
+                structure_data, base_currency, fx_provider, trading_days
+            )
+            if masks is not None:
+                self._apply_missing_masks(
+                    base_structure_data, trading_days, masks
+                )
+        self._base_structure_data = base_structure_data
 
         results: dict[str, pd.DataFrame] = {}
         self._generate_report_tree(
-            self._reports_spec, trade_history, leg_data, cost_map,
-            base_leg_data, [], results,
+            self._reports_spec, trade_history, structure_data, cost_map,
+            base_structure_data, [], results,
         )
 
         if self._output:
@@ -63,115 +86,188 @@ class Summary:
 
         return results
 
-    def _extract_leg_data(
+    def _extract_structure_data(
         self, trade_history: list, cost_map: dict,
         trading_days: list[str],
     ) -> list[dict]:
-
         rows = []
         for trade in trade_history:
             for structure in trade.structure_history:
+                leg_series = []
                 for leg_state in structure.legs:
                     pnl_list = leg_state.daily_total_pnl
                     if len(pnl_list) > 0:
-                        entry_date = structure.original_entry_date
+                        entry_date = structure.entry_date
                         if not entry_date:
                             raise ValueError(
                                 f"Structure {structure.structure_id} "
                                 f"(trade {trade.trade_id}) is missing "
-                                f"original_entry_date; cannot align leg "
-                                f"{leg_state.leg_id} P&L."
+                                f"entry_date; cannot align P&L."
                             )
                         entry_idx = trading_days.index(entry_date)
-                        pnl_start = entry_idx
+                        pnl_length = len(pnl_list)
 
                         if trade.exit_date is not None:
-                            pnl_end = trading_days.index(trade.exit_date)
+                            trade_end_idx = trading_days.index(trade.exit_date)
                         else:
-                            pnl_end = len(trading_days) - 1
+                            trade_end_idx = len(trading_days) - 1
 
-                        pnl_dates = trading_days[pnl_start:pnl_end + 1]
+                        struct_end_idx = entry_idx + pnl_length - 1
 
-                        if len(pnl_dates) != len(pnl_list):
+                        # Guard before any index access — a P&L longer than
+                        # the entire calendar must not raise IndexError from
+                        # inside the overrun message.
+                        if struct_end_idx >= len(trading_days):
                             raise ValueError(
-                                f"P&L length mismatch for leg {leg_state.leg_id} "
-                                f"(trade {trade.trade_id}, structure "
-                                f"{structure.structure_id}): expected "
-                                f"{len(pnl_dates)} day(s) "
-                                f"[{entry_date} -> "
-                                f"{trade.exit_date or trading_days[-1]}], "
-                                f"but leg has {len(pnl_list)} P&L entries."
+                                f"P&L for structure {structure.structure_id} "
+                                f"(trade {trade.trade_id}) extends beyond the "
+                                f"simulation calendar: entry_idx={entry_idx}, "
+                                f"pnl_length={pnl_length}, "
+                                f"len(trading_days)={len(trading_days)}."
                             )
-                        gross = pd.Series(pnl_list, index=pnl_dates, dtype=float)
+                        if struct_end_idx > trade_end_idx:
+                            raise ValueError(
+                                f"P&L for structure {structure.structure_id} "
+                                f"(trade {trade.trade_id}) exceeds the trade's "
+                                f"window: accrues {pnl_length} days from "
+                                f"{entry_date} (ends "
+                                f"{trading_days[struct_end_idx]}), but trade "
+                                f"ends {trading_days[trade_end_idx]}."
+                            )
+
+                        pnl_dates = trading_days[
+                            entry_idx : struct_end_idx + 1
+                        ]
+                        leg_series.append(
+                            pd.Series(pnl_list, index=pnl_dates, dtype=float)
+                        )
                     else:
-                        gross = pd.Series(pnl_list, dtype=float)
+                        leg_series.append(pd.Series(pnl_list, dtype=float))
 
-                    cost_series = cost_map.get(leg_state.leg_id, pd.Series(dtype=float))
-                    cost_aligned = cost_series.reindex(
-                        gross.index, fill_value=0.0,
+                if not structure.legs:
+                    raise ValueError(
+                        f"structure {structure.structure_id} has no legs"
                     )
+                if not leg_series:
+                    gross = pd.Series(dtype=float)
+                else:
+                    lengths = {len(series) for series in leg_series}
+                    if len(lengths) > 1:
+                        raise ValueError(
+                            f"leg P&L series lengths differ in structure "
+                            f"{structure.structure_id} (trade {trade.trade_id})"
+                        )
+                    gross = leg_series[0].copy()
+                    for series in leg_series[1:]:
+                        if not series.index.equals(gross.index):
+                            raise ValueError(
+                                f"leg P&L indexes differ in structure "
+                                f"{structure.structure_id} "
+                                f"(trade {trade.trade_id})"
+                            )
+                        gross = gross + series
 
-                    net = gross - cost_aligned
-
-                    rows.append({
-                        "trade": trade,
-                        "trade_id": trade.trade_id,
-                        "structure": structure,
-                        "structure_id": structure.structure_id,
-                        "leg": leg_state,
-                        "leg_id": leg_state.leg_id,
-                        "ticker": leg_state.contract.ticker,
-                        "currency": leg_state.contract.currency,
-                        "multiplier": leg_state.contract.multiplier,
-                        "tags": leg_state.tags,
-                        "params": leg_state.contract.params,
-                        "gross": gross,
-                        "cost": cost_aligned,
-                        "net": net,
-                    })
-                    for measure, ts_list in leg_state.valuation_data.items():
-                        key = f"{measure}_ts"
+                first = structure.legs[0]
+                cost_series = cost_map.get(
+                    structure.structure_id, pd.Series(dtype=float)
+                )
+                cost_aligned = cost_series.reindex(
+                    gross.index, fill_value=0.0,
+                )
+                row = {
+                    "trade": trade,
+                    "trade_id": trade.trade_id,
+                    "structure": structure,
+                    "structure_id": structure.structure_id,
+                    "ticker": first.contract.ticker.value,
+                    "currency": first.contract.currency,
+                    "underlying": first.contract.underlying,
+                    "tags": structure.tags,
+                    "gross": gross,
+                    "cost": cost_aligned,
+                    "net": gross - cost_aligned,
+                }
+                measures: dict[str, list] = {}
+                for leg_state in structure.legs:
+                    # Position-level and additive by contract, which is what
+                    # makes the structure-level sum below valid.
+                    for measure, ts_list in leg_state.risk_measures.items():
+                        measures.setdefault(measure, []).append(ts_list)
+                for measure, lists in measures.items():
+                    key = f"{measure}_ts"
+                    series_list = []
+                    for ts_list in lists:
                         if len(ts_list) > 0:
-                            rows[-1][key] = pd.Series(
-                                ts_list, index=gross.index, dtype=float,
+                            series_list.append(
+                                pd.Series(
+                                    ts_list, index=gross.index, dtype=float
+                                )
                             )
                         else:
-                            rows[-1][key] = pd.Series(ts_list, dtype=float)
-                    for key, ts_list in leg_state.pricing_inputs.items():
-                        if len(ts_list) > 0:
-                            rows[-1][key] = pd.Series(
-                                ts_list, index=gross.index, dtype=float,
+                            series_list.append(
+                                pd.Series(ts_list, dtype=float)
                             )
-                        else:
-                            rows[-1][key] = pd.Series(ts_list, dtype=float)
+                    total = series_list[0]
+                    for series in series_list[1:]:
+                        total = total + series
+                    row[key] = total
+                rows.append(row)
         return rows
 
     @staticmethod
-    def _group_legs_by_trade(leg_data: list[dict]) -> dict[str, list[dict]]:
+    def _group_structures_by_trade(structure_data: list[dict]) -> dict[str, list[dict]]:
         groups: dict[str, list[dict]] = {}
-        for d in leg_data:
+        for d in structure_data:
             tid = d["trade_id"]
             if tid not in groups:
                 groups[tid] = []
             groups[tid].append(d)
         return groups
 
-    def _adjust_for_missing_legs(
-        self, leg_data: list[dict], trading_days: list[str]
-    ) -> None:
+    def _missing_masks(
+        self, structure_data: list[dict], trading_days: list[str]
+    ) -> dict[str, pd.Series]:
+        """Per-trade mask of the days where any structure has genuine
+        missing data.
+
+        Computed once from the local-currency rows, before any mutation, and
+        reused for the converted rows: the mask describes the local data, not
+        the currency it is expressed in.
+        """
         td_index = pd.Index(trading_days, dtype=object)
 
-        groups = self._group_legs_by_trade(leg_data)
-
-        for trade_id, trade_legs in groups.items():
+        masks: dict[str, pd.Series] = {}
+        for trade_id, trade_structures in self._group_structures_by_trade(
+            structure_data
+        ).items():
             combined_mask = pd.Series(False, index=td_index)
-            for d in trade_legs:
-                gross = d["gross"]
-                genuine_nan = gross.isna()
-                mask = genuine_nan.reindex(td_index, fill_value=False)
+            for d in trade_structures:
+                mask = d["gross"].isna().reindex(td_index, fill_value=False)
                 combined_mask = combined_mask | mask
+            masks[trade_id] = combined_mask
+        return masks
 
-            for d in trade_legs:
+    def _apply_missing_masks(
+        self, structure_data: list[dict], trading_days: list[str],
+        masks: dict[str, pd.Series],
+    ) -> None:
+        """Apply the precomputed per-trade masks in place.
+
+        P&L series are re-derived from the masked cumulative sum so a masked
+        day's P&L lands on the next valid day; ``*_ts`` series are forward
+        filled and then reindexed.  Re-applying a mask is a no-op: the ``*_ts``
+        branch is idempotent by nature (forward-fill of a filled series,
+        reindex of an aligned one), and the P&L branch short-circuits once no
+        masked day carries a value.
+        """
+        td_index = pd.Index(trading_days, dtype=object)
+
+        groups = self._group_structures_by_trade(structure_data)
+
+        for trade_id, trade_structures in groups.items():
+            combined_mask = masks[trade_id]
+
+            for d in trade_structures:
                 series_keys = [k for k, v in d.items() if isinstance(v, pd.Series)]
 
                 for key in series_keys:
@@ -192,6 +288,16 @@ class Summary:
                     s_aligned = s.reindex(td_index, fill_value=0.0)
 
                     s_work = s_aligned.fillna(0.0)
+                    if not (s_work[combined_mask] != 0.0).any():
+                        # Nothing to defer: every masked day is already zero,
+                        # either because it has no value of its own or because
+                        # an earlier pass deferred it.  The cumsum-drop-diff
+                        # below is then the identity up to float
+                        # re-association, so assigning the aligned series
+                        # keeps a repeated pass bit-identical.
+                        d[key] = s_work
+                        continue
+
                     cs = s_work.cumsum()
                     cs_valid = cs[~combined_mask]
                     adjusted_daily = cs_valid.diff()
@@ -203,8 +309,8 @@ class Summary:
 
     def _generate_report_tree(
         self, reports_spec: dict, trade_history: list,
-        leg_data: list[dict], cost_map: dict,
-        base_leg_data: list[dict], path: list[str],
+        structure_data: list[dict], cost_map: dict,
+        base_structure_data: list[dict], path: list[str],
         results: dict[str, pd.DataFrame],
         parent_filter=None,
     ):
@@ -232,20 +338,22 @@ class Summary:
                         combined = group_filter
 
                 self._generate_report_tree(
-                    value["reports"], trade_history, leg_data, cost_map,
-                    base_leg_data, path + [key], results, combined,
+                    value["reports"], trade_history, structure_data, cost_map,
+                    base_structure_data, path + [key], results, combined,
                 )
             else:
                 filtered_trades = self._filter_trades(trade_history, effective_filter)
-                filtered_leg_data = [d for d in leg_data if d["trade"] in filtered_trades]
-                filtered_base_leg_data = [
-                    d for d in base_leg_data if d["trade"] in filtered_trades
+                filtered_structure_data = [
+                    d for d in structure_data if d["trade"] in filtered_trades
+                ]
+                filtered_base_structure_data = [
+                    d for d in base_structure_data if d["trade"] in filtered_trades
                 ]
 
                 report_name = "_".join(path + [key])
                 self._build_report(
-                    key, value, filtered_trades, filtered_leg_data,
-                    filtered_base_leg_data, report_name, results,
+                    key, value, filtered_trades, filtered_structure_data,
+                    filtered_base_structure_data, report_name, results,
                 )
 
     def _filter_trades(self, trades: list, filter_fn) -> list:
@@ -255,7 +363,7 @@ class Summary:
 
     def _build_report(
         self, report_name: str, config, trades: list,
-        leg_data: list[dict], base_leg_data: list[dict],
+        structure_data: list[dict], base_structure_data: list[dict],
         output_name: str, results: dict,
     ):
         from backtester.reports import REPORTS
@@ -266,71 +374,72 @@ class Summary:
         report = report_cls()
         if report_cls.requires_local_currency:
             dfs = report.build(
-                self, trades, leg_data, config, output_name,
+                self, trades, structure_data, config, output_name,
                 self._aligned_fx_factors,
             )
         else:
             dfs = report.build(
-                self, trades, base_leg_data, config, output_name,
+                self, trades, base_structure_data, config, output_name,
                 None,
             )
         results.update(dfs)
 
     def get_daily_series(
-        self, leg_data: list[dict], key: str,
+        self, structure_data: list[dict], key: str,
     ) -> pd.Series:
-        if not leg_data:
+        if not structure_data:
             return pd.Series(dtype=float)
 
-        legs_key = tuple(sorted(id(d) for d in leg_data))
-        cache_key = (legs_key, key, self._missing_mode)
+        structures_key = tuple(sorted(id(d) for d in structure_data))
+        cache_key = (structures_key, key, self._missing_mode)
         cached = self._agg_cache.get(cache_key)
         if cached is not None:
             return cached
 
         td_index = pd.Index(self._trading_days, dtype=object)
 
-        if self._missing_mode == "per_leg":
+        if self._missing_mode == "unaggregated":
             result = pd.concat(
-                [d[key].rename(d["leg_id"]) for d in leg_data], axis=1
+                [d[key].rename(d["structure_id"]) for d in structure_data],
+                axis=1,
             )
             self._agg_cache[cache_key] = result
             return result
 
-        filled = [d[key].fillna(0.0).reindex(td_index, fill_value=0.0) for d in leg_data]
+        filled = [d[key].fillna(0.0).reindex(td_index, fill_value=0.0) for d in structure_data]
         result = sum(filled)
 
         self._agg_cache[cache_key] = result
         return result
 
     def get_cumulative_series(
-        self, leg_data: list[dict], key: str
+        self, structure_data: list[dict], key: str
     ) -> pd.Series:
-        legs_key = tuple(sorted(id(d) for d in leg_data))
-        cache_key = ("cum", legs_key, key)
+        structures_key = tuple(sorted(id(d) for d in structure_data))
+        cache_key = ("cum", structures_key, key)
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
-        daily = self.get_daily_series(leg_data, key)
+        daily = self.get_daily_series(structure_data, key)
         result = daily.fillna(0.0).cumsum()
         self._cache[cache_key] = result
         return result
 
     def get_trade_totals(
-        self, leg_data: list[dict]
+        self, structure_data: list[dict]
     ) -> dict[str, dict[str, float]]:
-        legs_key = tuple(sorted(id(d) for d in leg_data))
-        cache_key = ("trade_totals", legs_key)
+        structures_key = tuple(sorted(id(d) for d in structure_data))
+        cache_key = ("trade_totals", structures_key)
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
 
-        groups = self._group_legs_by_trade(leg_data)
+        groups = self._group_structures_by_trade(structure_data)
         result: dict[str, dict[str, float]] = {}
-        for trade_id, legs in groups.items():
-            gross_total = sum(d["gross"].fillna(0.0).sum() for d in legs)
-            cost_total = sum(d["cost"].fillna(0.0).sum() for d in legs)
-            net_total = sum(d["net"].fillna(0.0).sum() for d in legs)
+        for trade_id, structures in groups.items():
+            gross_total = sum(d["gross"].fillna(0.0).sum() for d in structures)
+            cost_total = sum(d["cost"].fillna(0.0).sum() for d in structures)
+            net_total = sum(d["net"].fillna(0.0).sum() for d in structures)
             result[trade_id] = {
                 "gross": gross_total,
                 "cost": cost_total,
@@ -350,93 +459,123 @@ class Summary:
             return config
         return {}
 
-    def _build_base_leg_data(
-        self, leg_data: list[dict], base_currency: str,
+    def _build_base_structure_data(
+        self, structure_data: list[dict], base_currency: str,
         fx_provider, trading_days: list[str],
     ) -> list[dict]:
-        """Convert every non-base leg to the base currency (post-processing).
+        """Convert every non-base structure to the base currency
+        (post-processing).
 
         Runs after missing-data handling and cost application have already
-        been applied to the local-currency leg data (design_notes.md 3.10
-        step 4). Legs already in the base currency are copied through.
+        been applied to the local-currency structure data (design_notes.md 3.10
+        step 4). Structures already in the base currency are copied through.
         """
         td_index = pd.Index(trading_days, dtype=object)
-        base_leg_data: list[dict] = []
+        base_structure_data: list[dict] = []
 
-        for d in leg_data:
-            leg_currency = d.get("currency", "USD")
-            if leg_currency == base_currency:
-                base_leg_data.append(dict(d))
+        for d in structure_data:
+            structure_currency = d.get("currency", "USD")
+            if structure_currency == base_currency:
+                base_structure_data.append(dict(d))
                 continue
 
-            converted = self._convert_leg_to_base(
-                d, leg_currency, base_currency, fx_provider, td_index
+            converted = self._convert_structure_to_base(
+                d, structure_currency, base_currency, fx_provider, td_index
             )
-            base_leg_data.append(converted if converted is not None else dict(d))
+            base_structure_data.append(converted if converted is not None else dict(d))
 
-        return base_leg_data
+        return base_structure_data
 
-    def _convert_leg_to_base(
-        self, leg: dict, leg_currency: str, base_currency: str,
+    def _convert_structure_to_base(
+        self, row: dict, structure_currency: str, base_currency: str,
         fx_provider, td_index: pd.Index,
     ) -> dict | None:
-        """Convert one leg's P&L / cost / component-PnL / risk series to base.
+        """Convert one structure's P&L / cost / component-PnL / risk series
+        to base.
 
         P&L and cost series use the cumulative-spot method (convert the
         cumulative local series to base, then difference back to daily).
         Risk measures (``*_ts``) are multiplied by the spot factor directly.
 
-        Returns ``None`` when the FX provider has no series for the pair, so
-        the caller keeps the leg unconverted (with a warning) rather than
-        producing an all-zeros series.
+        A missing observation is bridged with the last known rate before
+        conversion: the rate is carried, never the converted P&L, so a gap day
+        still reports the FX P&L on the running position.  The raw factor is
+        what stays cached, so the gap remains visible in the ``fx_<pair>``
+        column; there is no staleness bound, consistent with
+        ``reference_price``.
+
+        Returns ``None`` when the FX provider has no series for the pair, or
+        when the series has no usable observation at all, so the caller keeps
+        the structure unconverted (with a warning) rather than producing an
+        all-zeros series.
         """
-        pair_key = f"fx_{leg_currency}{base_currency}"
+        pair_key = f"fx_{structure_currency}{base_currency}"
         if pair_key in self._aligned_fx_factors:
             factor_aligned = self._aligned_fx_factors[pair_key]
         else:
             factor = fx_provider.get_conversion_series(
-                leg_currency, base_currency, str(td_index[0]), str(td_index[-1])
+                structure_currency, base_currency,
+                str(td_index[0]), str(td_index[-1]),
             )
             if factor is None:
                 warnings.warn(
-                    f"No FX series for {leg_currency}{base_currency}; "
-                    f"leg {leg['leg_id']} ({leg['ticker']}) left in "
-                    f"{leg_currency}."
+                    f"No FX series for {structure_currency}{base_currency}; "
+                    f"structure {row['structure_id']} ({row['ticker']}) left "
+                    f"in {structure_currency}."
                 )
                 return None
             factor_aligned = factor.reindex(td_index)
             self._aligned_fx_factors[pair_key] = factor_aligned
 
-        out = dict(leg)
+        factor_used = factor_aligned.ffill()
+        if factor_used.isna().all():
+            warnings.warn(
+                f"No usable FX observation for {structure_currency}{base_currency}; "
+                f"structure {row['structure_id']} ({row['ticker']}) left in "
+                f"{structure_currency}."
+            )
+            return None
+
+        out = dict(row)
         for key in ("gross", "cost", "net"):
-            out[key] = self._cumulative_spot_convert(leg[key], factor_aligned)
+            out[key] = self._cumulative_spot_convert(row[key], factor_used)
         for key in list(out.keys()):
             if key.endswith("_pnl"):
-                out[key] = self._cumulative_spot_convert(out[key], factor_aligned)
+                out[key] = self._cumulative_spot_convert(out[key], factor_used)
             elif key.endswith("_ts"):
-                out[key] = out[key].reindex(td_index) * factor_aligned
+                out[key] = out[key].reindex(td_index) * factor_used
 
         return out
 
     @staticmethod
     def _cumulative_spot_convert(
-        series: pd.Series, factor_aligned: pd.Series
+        series: pd.Series, factor: pd.Series
     ) -> pd.Series:
-        nan_mask = factor_aligned.reindex(series.index).isna()
+        """Convert one local-currency daily series to base.
+
+        Cumulative conversion, then difference: the second term
+        ``cum_local(d-1) * (f(d) - f(d-1))`` is the FX P&L on the running
+        position, which a plain daily multiplication would drop.
+
+        ``factor`` must already carry the last known rate across missing
+        observations (the caller forward-fills it): a gap is bridged, not
+        propagated, so it stays visible in the ``fx_`` column -- which reports
+        the raw factor -- but never opens a hole in a total.
+        """
         cum_local = series.fillna(0.0).cumsum()
-        cum_base = (cum_local * factor_aligned).ffill()
+        cum_base = cum_local * factor
         daily_base = cum_base.diff()
-        # cum_base is aligned to td_index, so it is NaN before the leg's entry
-        # date; diff() therefore yields NaN at the entry date as well. Anchor
-        # the first converted increment on the first VALID label (the entry
-        # date), not on position 0 (which may precede the leg).
+        # cum_base is aligned to td_index, so it is NaN before the
+        # structure's entry date; diff() therefore yields NaN at the entry date
+        # as well. Anchor the first converted increment on the first VALID label
+        # (the entry date), not on position 0 (which may precede the structure).
+        # A leading rate gap is the same case: the first day with an
+        # observation anchors the cumulative.
         first_valid = cum_base.first_valid_index()
         if first_valid is not None:
             daily_base.loc[first_valid] = cum_base.loc[first_valid]
         daily_base = daily_base.fillna(0.0)
-        daily_base = daily_base.reindex(series.index)
-        daily_base[nan_mask] = float("nan")
-        return daily_base
+        return daily_base.reindex(series.index)
 
     def _write_output(self, results: dict):
         fmt = self._output.get("format", "csv")

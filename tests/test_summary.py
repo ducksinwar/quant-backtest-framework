@@ -2,14 +2,74 @@ import numpy as np
 import pandas as pd
 import pytest
 from backtester.cost_model import CostModel, EquityCostCalculator
+from backtester.execution import (
+    ExecutionGroupRecord,
+    ExecutionOutcome,
+    LegFill,
+)
+from backtester.execution_log import ExecutionGroupLog
+from backtester.identifiers import ClassTicker, Ticker
 from backtester.instruments import Contract, LegState
+from backtester.order_mapping import OrderMapping
+from backtester.orders import (
+    Order,
+    OrderGroup,
+    OrderLeg,
+    OrderOutcome,
+    OrderSide,
+)
 from backtester.strategy_structure import StrategyStructure
 from backtester.summary import Summary
 from backtester.trade import Trade
 
 
-def _make_trade(trade_id, entry_date, exit_date, leg_id, pnl_list, tags=None, ticker="SPY"):
-    contract = Contract(ticker=ticker, asset_class="equity")
+def _generate(summary, trades, cost_model, **kwargs):
+    """``Summary.generate`` with empty execution sources unless supplied."""
+    if cost_model is not None:
+        kwargs.setdefault("execution_log", ())
+        kwargs.setdefault("order_mapping", OrderMapping())
+    return summary.generate(trades, cost_model, **kwargs)
+
+
+def _cost_sources(entries):
+    """Build (records, mapping) charging each entry on its structure."""
+    log = ExecutionGroupLog()
+    edges = []
+    for index, (structure_id, date, price, size) in enumerate(entries):
+        contract = Contract(
+            class_ticker=ClassTicker("SPY"),
+            ticker=Ticker("SPY"),
+            asset_class="equity",
+        )
+        order = Order(
+            order_id=f"o{index}",
+            legs=(
+                OrderLeg(
+                    side=OrderSide.BUY,
+                    quantity=abs(size),
+                    contract=contract,
+                ),
+            ),
+        )
+        log.append(ExecutionGroupRecord(
+            order_group=OrderGroup(orders=(order,)),
+            date=date,
+            outcome=ExecutionOutcome.FILLED,
+            probe_status={order.order_id: OrderOutcome.FILLED},
+            fills={order.order_id: (
+                LegFill(contract=contract, signed_size=size, price=price),
+            )},
+        ))
+        edges.append((order.order_id, f"a{index}", "t1", structure_id))
+    return log.records, OrderMapping(ownership=tuple(edges))
+
+
+def _make_trade(trade_id, entry_date, exit_date, leg_id, pnl_list, tags=None,
+                ticker="SPY", underlying=None):
+    contract = Contract(
+        class_ticker=ClassTicker(ticker), ticker=Ticker(ticker),
+        asset_class="equity", underlying=underlying,
+    )
     leg = LegState(
         contract=contract, leg_id=leg_id,
         current_size=100.0, entry_price=450.0, current_price=455.0,
@@ -19,10 +79,12 @@ def _make_trade(trade_id, entry_date, exit_date, leg_id, pnl_list, tags=None, ti
     structure = StrategyStructure(
         structure_id=f"s_{trade_id}", legs=[leg],
     )
-    structure.original_entry_date = entry_date
+    structure.entry_date = entry_date
     structure.open(entry_date)
     if exit_date:
-        structure.unwind(exit_date, fraction=1.0)
+        structure.apply_deltas(
+            [(-l.current_size, l.current_price) for l in structure.legs]
+        )
 
     trade = Trade(trade_id=trade_id, tags=tags)
     trade.entry_date = entry_date
@@ -40,11 +102,11 @@ class TestSummaryEquityCurve:
             leg_id, [10.0, -5.0, 20.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"equity_curve": True}}
         summary = Summary(spec)
         trading_days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
-        result = summary.generate([trade], cost_model, trading_days=trading_days)
+        result = _generate(summary, [trade], cost_model, trading_days=trading_days)
 
         assert result is not None
         assert "equity_curve" in result
@@ -63,17 +125,19 @@ class TestSummaryEquityCurve:
             "t1", "2024-01-02", "2024-01-05",
             leg_id, [100.0, -50.0],
         )
-        # Inject cost_exposures into the open event so CostModel finds it
-        structure = trade.structure_history[0]
-        structure.event_log[0]["cost_exposures"] = {
-            leg_id: {"notional_per_unit": 450.0},
-        }
+        # Charge 450 * 100 * 2/10000 = 9.0 on the entry date via the log.
+        records, mapping = _cost_sources([
+            ("s_t1", "2024-01-02", 450.0, 100.0),
+        ])
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"equity_curve": True}}
         summary = Summary(spec)
         trading_days = ["2024-01-02", "2024-01-03", "2024-01-05"]
-        result = summary.generate([trade], cost_model, trading_days=trading_days)
+        result = _generate(
+            summary, [trade], cost_model, trading_days=trading_days,
+            execution_log=records, order_mapping=mapping,
+        )
 
         df = result["equity_curve"]
         # Opening-day P&L is 0.0; cost event still occurs on the entry date
@@ -92,10 +156,10 @@ class TestSummaryEquityCurve:
             leg_id, [10.0, -5.0, 20.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"equity_curve": {"include": ["gross", "net"]}}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["equity_curve"]
         assert "gross" in df.columns
@@ -112,10 +176,10 @@ class TestSummaryTradeSummary:
             tags=["alpha", "momentum"],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"trade_summary": True}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["trade_summary"]
         assert len(df) == 1
@@ -131,10 +195,10 @@ class TestSummaryTradeSummary:
             leg_id, [100.0, -50.0, 30.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"trade_summary": True}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["trade_summary"]
         assert df.iloc[0]["gross_pnl"] == pytest.approx(80.0)
@@ -149,10 +213,10 @@ class TestSummaryMissingDataModes:
             leg_id, [10.0, float("nan"), 20.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
-        spec = {"reports": {"equity_curve": True}, "missing_data_mode": "any"}
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        spec = {"reports": {"equity_curve": True}, "missing_data_mode": "allow_partial"}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["equity_curve"]
         assert not df["net"].isna().any()
@@ -164,13 +228,19 @@ class TestSummaryMissingDataModes:
         t1, l1 = _make_trade("t1", "2024-01-02", None, leg1_id, [10.0, -5.0, 20.0])
         t2, l2 = _make_trade("t2", "2024-01-02", None, leg2_id, [5.0, float("nan"), 15.0])
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
-        spec = {"reports": {"equity_curve": True}, "missing_data_mode": "all"}
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        spec = {"reports": {"equity_curve": True}, "missing_data_mode": "all_or_nothing"}
         summary = Summary(spec)
-        result = summary.generate([t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["equity_curve"]
         assert not df["net"].isna().any()
+
+
+@pytest.mark.parametrize("mode", ["any", "all", "per_leg", "garbage"])
+def test_unknown_missing_data_mode_is_refused(mode):
+    with pytest.raises(ValueError, match="unknown missing_data_mode"):
+        Summary({"missing_data_mode": mode})
 
 
 class TestSummaryFiltering:
@@ -181,7 +251,7 @@ class TestSummaryFiltering:
         t1, l1 = _make_trade("t1", "2024-01-02", None, leg1_id, [10.0, 20.0, 5.0], tags=["alpha"])
         t2, l2 = _make_trade("t2", "2024-01-02", None, leg2_id, [5.0, 15.0, 8.0], tags=["beta"])
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {
             "reports": {
                 "alpha_group": {
@@ -193,7 +263,7 @@ class TestSummaryFiltering:
             },
         }
         summary = Summary(spec)
-        result = summary.generate([t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         assert "alpha_group_trade_summary" in result
         df = result["alpha_group_trade_summary"]
@@ -207,7 +277,7 @@ class TestSummaryFiltering:
         t1, l1 = _make_trade("t1", "2024-01-02", None, leg1_id, [10.0, 5.0, 3.0], tags=["live"])
         t2, l2 = _make_trade("t2", "2024-01-02", None, leg2_id, [5.0, 2.0, 1.0], tags=["dead"])
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {
             "reports": {
                 "filter": lambda t: t.tags and "live" in t.tags,
@@ -215,7 +285,7 @@ class TestSummaryFiltering:
             },
         }
         summary = Summary(spec)
-        result = summary.generate([t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         df = result["trade_summary"]
         assert len(df) == 1
@@ -230,10 +300,10 @@ class TestSummaryMetrics:
             leg_id, [10.0, -5.0, 20.0, 15.0, -10.0, 8.0, 12.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"metrics": True}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07", "2024-01-08", "2024-01-09"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07", "2024-01-08", "2024-01-09"])
 
         assert "metrics" in result
         df = result["metrics"]
@@ -248,10 +318,10 @@ class TestSummaryMetrics:
             leg_id, [10.0, -5.0, 20.0, 15.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"metrics": {"include": ["sharpe_gross"]}}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"])
 
         df = result["metrics"]
         assert "sharpe_gross" in df.columns
@@ -266,10 +336,10 @@ class TestSummaryHitRatio:
             leg_id, [10.0, -5.0, 20.0, -10.0, 5.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"hit_ratio": True}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07"])
 
         assert "hit_ratio" in result
         df = result["hit_ratio"]
@@ -285,14 +355,14 @@ class TestSummaryPeriodicMetrics:
             leg_id, [10.0, -5.0, 20.0, -10.0, 5.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"periodic_metrics": {"timeframe": "yearly"}}}
         summary = Summary(spec)
         trading_days = [
             "2024-01-02", "2024-01-03", "2024-01-04",
             "2024-01-05", "2024-01-06", "2024-01-07",
         ]
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=trading_days,
         )
 
@@ -311,10 +381,10 @@ class TestSummaryDrawdownTable:
             leg_id, [10.0, -5.0, -8.0, 3.0, 6.0, -2.0, 4.0],
         )
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"drawdown_table": {"top_n": 3}}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07", "2024-01-08", "2024-01-09"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06", "2024-01-07", "2024-01-08", "2024-01-09"])
 
         assert "drawdown_table_gross" in result
         assert "drawdown_table_net" in result
@@ -330,10 +400,10 @@ class TestSummaryByUnderlying:
         t2, l2 = _make_trade("t2", "2024-01-02", None, leg2_id, [5.0, 10.0, -3.0])
         # SPY is default
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"by_underlying": True}}
         summary = Summary(spec)
-        result = summary.generate([t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [t1, t2], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
 
         assert "AAPL_equity_curve" in result
         assert "SPY_equity_curve" in result
@@ -341,10 +411,10 @@ class TestSummaryByUnderlying:
 
 class TestSummaryEmpty:
     def test_empty_trade_history(self):
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"trade_summary": True}}
         summary = Summary(spec)
-        result = summary.generate([], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
         assert result == {}
 
 
@@ -354,10 +424,10 @@ class TestSummaryNoOutputReturnsDict:
         trade, leg = _make_trade(
             "t1", "2024-01-02", None, leg_id, [10.0, 5.0, 3.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"equity_curve": True}}
         summary = Summary(spec)
-        result = summary.generate([trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+        result = _generate(summary, [trade], cost_model, trading_days=["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
         assert isinstance(result, dict)
         assert "equity_curve" in result
 
@@ -379,7 +449,7 @@ class TestSummaryRegistryExtensibility:
             METRIC_CALCULATORS["dummy_metric"] = DummyMetricCalculator()
 
             class DummyReport(BaseReport):
-                def build(self, summary, trades, leg_data, report_config,
+                def build(self, summary, trades, structure_data, report_config,
                           output_name, fx_series):
                     return {output_name: pd.DataFrame([{"dummy": 42}])}
 
@@ -389,10 +459,10 @@ class TestSummaryRegistryExtensibility:
             trade, leg = _make_trade(
                 "t1", "2024-01-02", None, leg_id, [10.0, 5.0],
             )
-            cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+            cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
             spec = {"reports": {"dummy_report": True}}
             summary = Summary(spec)
-            result = summary.generate(
+            result = _generate(summary, 
                 [trade], cost_model,
                 trading_days=["2024-01-02", "2024-01-03", "2024-01-04"],
             )
@@ -418,9 +488,10 @@ class _FakeFxProvider:
 
 
 def _make_trade_currency(trade_id, entry_date, exit_date, leg_id, pnl_list,
-                         currency="EUR", ticker="SXRT"):
+                         currency="EUR", ticker="SXRT", underlying=None):
     contract = Contract(
-        ticker=ticker, asset_class="equity", currency=currency,
+        class_ticker=ClassTicker(ticker), ticker=Ticker(ticker),
+        asset_class="equity", currency=currency, underlying=underlying,
     )
     leg = LegState(
         contract=contract, leg_id=leg_id,
@@ -428,16 +499,46 @@ def _make_trade_currency(trade_id, entry_date, exit_date, leg_id, pnl_list,
     )
     leg.daily_total_pnl = [0.0] + pnl_list
     structure = StrategyStructure(structure_id=f"s_{trade_id}", legs=[leg])
-    structure.original_entry_date = entry_date
+    structure.entry_date = entry_date
     structure.open(entry_date)
     if exit_date:
-        structure.unwind(exit_date, fraction=1.0)
+        structure.apply_deltas(
+            [(-l.current_size, l.current_price) for l in structure.legs]
+        )
     trade = Trade(trade_id=trade_id, tags=None)
     trade.entry_date = entry_date
     trade.exit_date = exit_date
     trade.structure_history = [structure]
     trade.active_structures = [] if exit_date else [structure]
     return trade, leg
+
+
+def _make_multi_structure_trade(specs, trade_id="t1", entry_date="2024-01-02"):
+    """One trade holding several single-leg structures.
+
+    ``specs`` is ``[(ticker, underlying, currency, pnl_list, price), ...]``.
+    Explicit ``underlying`` is what lets two tickers share one report group.
+    """
+    structures = []
+    for ticker, underlying, currency, pnl, price in specs:
+        contract = Contract(
+            class_ticker=ClassTicker(ticker), ticker=Ticker(ticker),
+            asset_class="equity", underlying=underlying, currency=currency,
+        )
+        leg = LegState(
+            contract=contract, leg_id=f"leg_{ticker}",
+            current_size=100.0, entry_price=price, current_price=price,
+        )
+        leg.daily_total_pnl = [0.0] + list(pnl)
+        structure = StrategyStructure(structure_id=f"s_{ticker}", legs=[leg])
+        structure.entry_date = entry_date
+        structure.open(entry_date)
+        structures.append(structure)
+    trade = Trade(trade_id=trade_id)
+    trade.entry_date = entry_date
+    trade.structure_history = structures
+    trade.active_structures = structures
+    return trade
 
 
 class TestSummaryReportDispatch:
@@ -455,9 +556,9 @@ class TestSummaryReportDispatch:
         class LocalCurrencyReport(BaseReport):
             requires_local_currency = True
 
-            def build(self, summary, trades, leg_data, report_config,
+            def build(self, summary, trades, structure_data, report_config,
                       output_name, fx_series):
-                captured["leg_data"] = leg_data
+                captured["structure_data"] = structure_data
                 captured["fx_series"] = fx_series
                 return {output_name: pd.DataFrame([{"dummy": 42}])}
 
@@ -471,9 +572,9 @@ class TestSummaryReportDispatch:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"local_currency_report": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
@@ -484,8 +585,8 @@ class TestSummaryReportDispatch:
         assert captured["fx_series"]["fx_EURUSD"].tolist() == pytest.approx(
             [1.10, 1.12, 1.14]
         )
-        assert captured["leg_data"][0] is not summary._base_leg_data[0]
-        assert captured["leg_data"][0]["gross"].tolist() == pytest.approx(
+        assert captured["structure_data"][0] is not summary._base_structure_data[0]
+        assert captured["structure_data"][0]["gross"].tolist() == pytest.approx(
             [0.0, 10.0, 5.0]
         )
 
@@ -506,10 +607,10 @@ class TestSummaryFXConversion:
             "t1", "2024-01-02", "2024-01-05", "leg_1",
             [100.0, -50.0, 25.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         spec = {"reports": {"equity_curve": True}}
         summary = Summary(spec)
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
         )
@@ -524,9 +625,9 @@ class TestSummaryFXConversion:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0, -3.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"equity_curve": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
         )
@@ -537,9 +638,9 @@ class TestSummaryFXConversion:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0, -3.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"equity_curve": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
         )
         ec = result["equity_curve"]
@@ -551,12 +652,12 @@ class TestSummaryFXConversion:
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0, 3.0],
             currency="GBP", ticker="BARC",
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"equity_curve": True}})
         import warnings as _w
         with _w.catch_warnings(record=True) as caught:
             _w.simplefilter("always")
-            result = summary.generate(
+            result = _generate(summary, 
                 [trade], cost_model, trading_days=self.TRADING_DAYS,
                 base_currency="USD",
                 fx_provider=_FakeFxProvider(self._factor()),
@@ -573,18 +674,22 @@ class TestSummaryFXConversion:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
-        # 'any' mode (default): NaN daily base P&L on the gap day aggregates to
-        # 0.0, keeping the equity curve continuous; the fx column preserves the
-        # genuine NaN on the gap day (no forward-fill).
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        # Local daily [0, 100, 50, 25].  The 2024-01-03 rate is missing and is
+        # carried at 1.10, so the cumulative base curve is
+        # 0 / 100*1.10 / 150*1.11 / 175*1.13.  Before this change the *product*
+        # was forward-filled instead, which zeroed the gap day and paid it back
+        # as a lump on 2024-01-04: 0 / 0 / 166.5 / 197.75.
         summary = Summary({"reports": {"by_underlying": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
         ec = result["SXRT_equity_curve"]
-        assert ec["gross"].tolist() == pytest.approx([0.0, 0.0, 166.5, 197.75])
+        assert ec["gross"].tolist() == pytest.approx([0.0, 110.0, 166.5, 197.75])
         assert not ec["gross"].isna().any()
+        # The fx_ column keeps the raw factor: it is diagnostic, so it still
+        # shows the gap that the total no longer has.
         assert pd.isna(ec["fx_EURUSD"].loc["2024-01-03"])
         assert ec["fx_EURUSD"].loc["2024-01-02"] == pytest.approx(1.10)
         assert ec["fx_EURUSD"].loc["2024-01-04"] == pytest.approx(1.11)
@@ -598,20 +703,23 @@ class TestSummaryFXConversion:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({
             "reports": {"equity_curve": True},
-            "missing_data_mode": "all",
+            "missing_data_mode": "all_or_nothing",
         })
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
         ec = result["equity_curve"]
-        assert ec["gross"].tolist() == pytest.approx([0.0, 0.0, 166.5, 197.75])
+        # Same vector as allow_partial.  The mask is computed from the local
+        # rows and this fixture has no local NaN, so it is empty either way:
+        # an FX gap is no longer treated as missing data by all_or_nothing.
+        assert ec["gross"].tolist() == pytest.approx([0.0, 110.0, 166.5, 197.75])
         assert not ec["gross"].isna().any()
 
-    def test_missing_rate_nan_gap_per_leg_mode(self):
+    def test_missing_rate_nan_gap_unaggregated_mode(self):
         factor = pd.Series(
             [1.10, float("nan"), 1.11, 1.13],
             index=self.TRADING_DAYS, dtype=float,
@@ -619,29 +727,228 @@ class TestSummaryFXConversion:
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({
             "reports": {"trade_summary": True},
-            "missing_data_mode": "per_leg",
+            "missing_data_mode": "unaggregated",
         })
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        daily = summary.get_daily_series(summary._base_leg_data, "gross")
-        assert pd.isna(daily.loc["2024-01-03", "leg_1"])
-        assert daily.loc["2024-01-02", "leg_1"] == pytest.approx(0.0)
-        assert daily.loc["2024-01-04", "leg_1"] == pytest.approx(166.5)
-        assert daily.loc["2024-01-05", "leg_1"] == pytest.approx(31.25)
+        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        # Increments of the curve above: the gap day carries the rate and
+        # contributes 100*1.10, so 2024-01-04 is 56.5 -- not the 166.5 the old
+        # product-ffill produced, and no longer NaN.
+        assert daily.loc["2024-01-02", "s_t1"] == pytest.approx(0.0)
+        assert daily.loc["2024-01-03", "s_t1"] == pytest.approx(110.0)
+        assert daily.loc["2024-01-04", "s_t1"] == pytest.approx(56.5)
+        assert daily.loc["2024-01-05", "s_t1"] == pytest.approx(31.25)
+        assert not daily["s_t1"].isna().any()
+
+    def test_terminal_rate_gap_keeps_the_last_day(self):
+        # The motivating bug: an open trade whose last observations have no FX
+        # row.  Forward-filling the product froze the converted cumulative at
+        # 111 and silently dropped 83.25 of P&L.
+        factor = pd.Series(
+            [1.10, 1.11, float("nan"), float("nan")],
+            index=self.TRADING_DAYS, dtype=float,
+        )
+        trade, leg = _make_trade_currency(
+            "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        summary = Summary({"reports": {"trade_summary": True}})
+        _generate(summary, 
+            [trade], cost_model, trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(factor),
+        )
+        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        # Carried at the last known rate 1.11: the final day converts at 1.11
+        # and the total is 175 * 1.11.
+        assert daily.loc["2024-01-04"] == pytest.approx(50.0 * 1.11)
+        assert daily.loc["2024-01-05"] == pytest.approx(25.0 * 1.11)
+        assert daily.sum() == pytest.approx(175.0 * 1.11)
+
+    def test_masked_day_with_live_rate_zeroes_then_defers(self):
+        # A local P&L gap on a day whose rate exists and moves.  Zeroing the
+        # local series is not enough: the converted series carries a
+        # revaluation of 100 * (1.12 - 1.11) = 1.0 from the running position,
+        # and all_or_nothing has to suppress that too -- on the day itself, not
+        # a day later.
+        factor = pd.Series(
+            [1.10, 1.11, 1.12, 1.13],
+            index=self.TRADING_DAYS, dtype=float,
+        )
+        trade, leg = _make_trade_currency(
+            "t1", "2024-01-02", None, "leg_1", [100.0, float("nan"), 25.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        summary = Summary({
+            "reports": {"trade_summary": True},
+            "missing_data_mode": "all_or_nothing",
+        })
+        _generate(summary, 
+            [trade], cost_model, trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(factor),
+        )
+        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        assert daily.loc["2024-01-02"] == pytest.approx(0.0)
+        assert daily.loc["2024-01-03"] == pytest.approx(100.0 * 1.11)
+        assert daily.loc["2024-01-04"] == 0.0        # exactly, and not NaN
+        assert not pd.isna(daily.loc["2024-01-04"])
+        # Day 5 carries its own increment (25 * 1.13), the running position's
+        # revaluation (100 * (1.13 - 1.12)) and the revaluation deferred from
+        # the masked day (100 * (1.12 - 1.11)).
+        assert daily.loc["2024-01-05"] == pytest.approx(
+            25.0 * 1.13 + 100.0 * (1.13 - 1.12) + 100.0 * (1.12 - 1.11)
+        )
+        assert daily.sum() == pytest.approx(125.0 * 1.13)
+
+    def test_apply_missing_masks_is_idempotent(self):
+        # Base-currency rows are shallow copies that share their Series with
+        # the local rows, so generate() applies the same masks to objects it
+        # has already transformed.  The second pass must be a byte no-op: the
+        # *_ts branch is idempotent by nature, and the P&L branch has to be
+        # because this fixture really defers something on the first pass.
+        summary = Summary({
+            "reports": {}, "missing_data_mode": "all_or_nothing",
+        })
+        trade = _make_multi_structure_trade([
+            ("AAA", "AAA", "EUR", [100.0, float("nan"), 25.0], 30.0),
+            ("BBB", "BBB", "EUR", [50.0, 9.0, 5.0], 30.0),
+        ])
+        trade.structure_history[0].legs[0].risk_measures = {
+            "delta": [0.0, 10.0, float("nan"), 12.0],
+        }
+
+        rows = summary._extract_structure_data([trade], {}, self.TRADING_DAYS)
+        masks = summary._missing_masks(rows, self.TRADING_DAYS)
+        summary._apply_missing_masks(rows, self.TRADING_DAYS, masks)
+
+        # BBB has a real value on AAA's gap day, so it is deferred by 9.0.
+        assert rows[1]["gross"].tolist() == pytest.approx([0.0, 50.0, 0.0, 14.0])
+        gross_once = [r["gross"].copy() for r in rows]
+        ts_once = rows[0]["delta_ts"].copy()
+
+        summary._apply_missing_masks(rows, self.TRADING_DAYS, masks)
+
+        for row, first in zip(rows, gross_once):
+            assert row["gross"].to_numpy().tobytes() == first.to_numpy().tobytes()
+            assert row["gross"].equals(first)
+        assert rows[0]["delta_ts"].to_numpy().tobytes() == ts_once.to_numpy().tobytes()
+        assert rows[0]["delta_ts"].equals(ts_once)
+
+    def test_apply_missing_masks_is_a_fixed_point_on_mixed_magnitudes(self):
+        # Hand-written, rounded fixtures are accidentally fixed points: the
+        # cumsum-drop-diff only re-associates on full-mantissa values spread
+        # across magnitudes, which is what a P&L series actually is.  One leg
+        # prices every other day, so half the trade's days are masked and every
+        # second day's P&L is deferred.  Without the short-circuit in
+        # _apply_missing_masks the second pass moves a value by ~1e-10 here.
+        rng = np.random.default_rng(5)
+        trading_days = (
+            [f"2024-01-{day:02d}" for day in range(1, 32)]
+            + [f"2024-02-{day:02d}" for day in range(1, 10)]
+        )
+        pnl = rng.normal(0.0, 1.0, 40) * 10.0 ** rng.integers(0, 7, 40)
+
+        summary = Summary({"reports": {}, "missing_data_mode": "all_or_nothing"})
+        trade = _make_multi_structure_trade([
+            ("AAA", "AAA", "EUR", [0.0] * 39, 30.0),
+            ("BBB", "BBB", "EUR", [0.0] * 39, 30.0),
+        ], entry_date="2024-01-01")
+        trade.structure_history[0].legs[0].daily_total_pnl = [
+            float("nan") if index % 2 else 0.0 for index in range(40)
+        ]
+        trade.structure_history[1].legs[0].daily_total_pnl = [
+            float(value) for value in pnl
+        ]
+
+        rows = summary._extract_structure_data([trade], {}, trading_days)
+        masks = summary._missing_masks(rows, trading_days)
+        assert int(masks[trade.trade_id].sum()) == 20
+
+        summary._apply_missing_masks(rows, trading_days, masks)
+        once = [row["gross"].copy() for row in rows]
+        summary._apply_missing_masks(rows, trading_days, masks)
+        for row, first in zip(rows, once):
+            assert row["gross"].to_numpy().tobytes() == first.to_numpy().tobytes()
+
+    def test_all_nan_rate_leaves_structure_local_with_warning(self):
+        # The pair file exists but covers none of the trade's dates, so every
+        # aligned observation is NaN: there is no rate to carry and no series to
+        # convert.  Same outcome as a missing pair, with its own warning.
+        factor = pd.Series(
+            [1.10, 1.11], index=["2030-01-02", "2030-01-03"], dtype=float,
+        )
+        trade, leg = _make_trade_currency(
+            "t1", "2024-01-02", None, "leg_1", [10.0, 5.0, 3.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        summary = Summary({"reports": {"equity_curve": True}})
+        import warnings as _w
+        with _w.catch_warnings(record=True) as caught:
+            _w.simplefilter("always")
+            result = _generate(summary, 
+                [trade], cost_model, trading_days=self.TRADING_DAYS,
+                base_currency="USD", fx_provider=_FakeFxProvider(factor),
+            )
+        assert any("No usable FX observation" in str(w.message) for w in caught)
+        assert not any("No FX series" in str(w.message) for w in caught)
+        ec = result["equity_curve"]
+        assert ec["gross"].tolist() == pytest.approx([0.0, 10.0, 15.0, 18.0])
+        assert summary._aligned_fx_factors["fx_EURUSD"].isna().all()
+
+    def test_risk_measure_carries_last_rate_across_gap(self):
+        factor = pd.Series(
+            [1.10, float("nan"), 1.11, 1.13],
+            index=self.TRADING_DAYS, dtype=float,
+        )
+        trade, leg = _make_trade_currency(
+            "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
+        )
+        leg.risk_measures = {"delta": [10.0, 10.0, 10.0, 10.0]}
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        summary = Summary({"reports": {"trade_summary": True}})
+        _generate(summary, 
+            [trade], cost_model, trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(factor),
+        )
+        ts = summary._base_structure_data[0]["delta_ts"]
+        # Before this change the gap day was NaN here and then zero-filled by
+        # get_daily_series under allow_partial -- a measured zero.
+        assert ts.loc["2024-01-03"] == pytest.approx(10.0 * 1.10)
+        assert ts.tolist() == pytest.approx([11.0, 11.0, 11.1, 11.3])
+
+    def test_leading_rate_gap_reports_zero_until_the_first_rate(self):
+        # A leading NaN cannot be filled: 2024-01-02 has no rate to carry, so
+        # it reports 0.0, and the first valid day anchors the cumulative.
+        factor = pd.Series(
+            [float("nan"), 1.11, 1.12, 1.13],
+            index=self.TRADING_DAYS, dtype=float,
+        )
+        trade, leg = _make_trade_currency(
+            "t1", "2024-01-02", None, "leg_1", [100.0, 50.0, 25.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        summary = Summary({"reports": {"trade_summary": True}})
+        _generate(summary, 
+            [trade], cost_model, trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(factor),
+        )
+        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        assert daily.tolist() == pytest.approx([0.0, 111.0, 57.0, 29.75])
+        assert daily.cumsum().iloc[-1] == pytest.approx(175.0 * 1.13)
 
     def test_hkd_equity_to_base_hkd(self):
         trade, leg = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0, 3.0],
             currency="HKD", ticker="HSI",
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"equity_curve": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="HKD", fx_provider=_FakeFxProvider(None),
         )
@@ -664,15 +971,16 @@ class TestSummaryFXConversion:
             "t1", "2024-01-03", "2024-01-05", "leg_1", [100.0, 5.0],
         )
         # Charge a cost on the ENTRY event only: 450 * 100 * 2/10000 = 9.0.
-        trade.structure_history[0].event_log[0]["cost_exposures"] = {
-            "leg_1": {"notional_per_unit": 450.0},
-        }
+        records, mapping = _cost_sources([
+            ("s_t1", "2024-01-03", 450.0, 100.0),
+        ])
 
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"equity_curve": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
+            execution_log=records, order_mapping=mapping,
         )
         ec = result["equity_curve"]
 
@@ -716,7 +1024,7 @@ class TestSummaryByUnderlyingCurrency:
         factor = pd.Series(
             [1.10, 1.12], index=self.TRADING_DAYS[:2], dtype=float,
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         return [t1, t2], cost_model, factor
 
     def test_currency_both_produces_local_and_base(self):
@@ -729,7 +1037,7 @@ class TestSummaryByUnderlyingCurrency:
                 },
             },
         })
-        result = summary.generate(
+        result = _generate(summary, 
             trades, cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
@@ -753,7 +1061,7 @@ class TestSummaryByUnderlyingCurrency:
         factor = pd.Series(
             [1.10, 1.12], index=self.TRADING_DAYS[:2], dtype=float,
         )
-        cost_model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({
             "reports": {
                 "by_underlying": {
@@ -762,7 +1070,7 @@ class TestSummaryByUnderlyingCurrency:
                 },
             },
         })
-        result = summary.generate(
+        result = _generate(summary, 
             [t1], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
@@ -772,7 +1080,7 @@ class TestSummaryByUnderlyingCurrency:
     def test_currency_base_default(self):
         trades, cost_model, factor = self._make()
         summary = Summary({"reports": {"by_underlying": True}})
-        result = summary.generate(
+        result = _generate(summary, 
             trades, cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
@@ -786,7 +1094,7 @@ class TestSummaryByUnderlyingCurrency:
         summary = Summary({
             "reports": {"by_underlying": {"currency": "local"}},
         })
-        result = summary.generate(
+        result = _generate(summary, 
             trades, cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
@@ -798,3 +1106,120 @@ class TestSummaryByUnderlyingCurrency:
         assert result["SXRT_equity_curve"]["gross"].tolist() == pytest.approx(
             [0.0, 10.0, 15.0]
         )
+
+
+class TestSummaryByUnderlyingIdentity:
+    """``by_underlying`` groups on the underlying, not on the ticker."""
+
+    TRADING_DAYS = ["2024-01-02", "2024-01-03", "2024-01-04"]
+
+    @staticmethod
+    def _cost_model():
+        return CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+
+    @staticmethod
+    def _factor():
+        return pd.Series(
+            [1.10, 1.12], index=["2024-01-02", "2024-01-03"], dtype=float,
+        )
+
+    @staticmethod
+    def _specs_shared():
+        return [
+            ("AAA1", "AAA", "USD", [10.0, 5.0], 100.0),
+            ("AAA2", "AAA", "USD", [10.0, 5.0], 100.0),
+        ]
+
+    @staticmethod
+    def _specs_spanning():
+        return [
+            ("SXRT", "SHARED", "EUR", [10.0, 5.0], 30.0),
+            ("SPY", "SHARED", "USD", [10.0, 5.0], 100.0),
+        ]
+
+    def test_two_tickers_sharing_one_underlying_produce_one_report(self):
+        trade = _make_multi_structure_trade(self._specs_shared())
+        summary = Summary({"reports": {"by_underlying": True}})
+        result = _generate(
+            summary, [trade], self._cost_model(),
+            trading_days=self.TRADING_DAYS,
+        )
+        assert "AAA_equity_curve" in result
+        assert not any(key.startswith("AAA1_") for key in result)
+        assert not any(key.startswith("AAA2_") for key in result)
+
+    def test_the_base_dataset_keeps_the_underlying_and_the_local_label(self):
+        trade = _make_multi_structure_trade([
+            ("SXRT", "SXRT", "EUR", [10.0, 5.0], 30.0),
+        ])
+        summary = Summary({"reports": {"by_underlying": True}})
+        _generate(
+            summary, [trade], self._cost_model(),
+            trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
+        )
+        # Converted per structure, but the local currency label survives so a
+        # spanning group remains detectable after conversion.
+        assert summary._base_structure_data[0]["underlying"] == "SXRT"
+        assert summary._base_structure_data[0]["currency"] == "EUR"
+
+    def test_a_spanning_underlying_is_base_only(self):
+        trade = _make_multi_structure_trade(self._specs_spanning())
+        summary = Summary({"reports": {"by_underlying": {
+            "currency": "base", "include": {"equity_curve": {}}}}})
+        result = _generate(
+            summary, [trade], self._cost_model(),
+            trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
+        )
+        assert "SHARED_equity_curve" in result
+        assert not any(
+            c.startswith("fx_") for c in result["SHARED_equity_curve"].columns
+        )
+        assert not any(key.endswith("_local") for key in result)
+
+    def test_a_spanning_underlying_emits_no_local_sheet_under_both(self):
+        trade = _make_multi_structure_trade(self._specs_spanning())
+        summary = Summary({"reports": {"by_underlying": {
+            "currency": "both", "include": {"equity_curve": {}}}}})
+        result = _generate(
+            summary, [trade], self._cost_model(),
+            trading_days=self.TRADING_DAYS,
+            base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
+        )
+        assert "SHARED_equity_curve" in result
+        assert "SHARED_equity_curve_local" not in result
+        assert not any(
+            c.startswith("fx_") for c in result["SHARED_equity_curve"].columns
+        )
+
+    def test_a_spanning_underlying_raises_under_local(self):
+        trade = _make_multi_structure_trade(self._specs_spanning())
+        summary = Summary({
+            "reports": {"by_underlying": {"currency": "local"}},
+        })
+        with pytest.raises(ValueError, match="spans currencies"):
+            _generate(
+                summary, [trade], self._cost_model(),
+                trading_days=self.TRADING_DAYS,
+                base_currency="USD",
+                fx_provider=_FakeFxProvider(self._factor()),
+            )
+
+
+class TestTradeSummaryUnderlyingColumn:
+    TRADING_DAYS = ["2024-01-02", "2024-01-03", "2024-01-04"]
+
+    def test_the_column_is_the_underlying_not_the_ticker(self):
+        trade = _make_multi_structure_trade([
+            ("AAA1", "AAA", "USD", [10.0, 5.0], 100.0),
+            ("AAA2", "AAA", "USD", [10.0, 5.0], 100.0),
+        ])
+        cost_model = CostModel({
+            ("equity", "spot"): EquityCostCalculator(bps=2.0),
+        })
+        summary = Summary({"reports": {"trade_summary": True}})
+        result = _generate(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
+        )
+        assert result["trade_summary"].iloc[0]["underlying"] == "AAA"

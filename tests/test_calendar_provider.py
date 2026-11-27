@@ -25,9 +25,15 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from backtester.calendar_provider import _MAX_LOOKAHEAD_DAYS, CalendarProvider
+from backtester.calendar_provider import (
+    ALL_CODE,
+    _MAX_LOOKAHEAD_DAYS,
+    CalendarProvider,
+    is_valid_calendar_day,
+)
 from backtester.data.csv_backend import CsvBackend
 from backtester.data.data_feed import DataFeed
+from backtester.identifiers import ClassTicker
 
 TEST_DATA_DIR = Path(__file__).parent / "test_data"
 
@@ -51,12 +57,21 @@ class StubBackend:
     def __init__(self, holidays: dict[str, frozenset[str]] | None = None):
         self._holidays = dict(holidays or {})
         self.holiday_calls: list[str] = []
+        #: SPY has a tradable calendar; VIX is data-only (no instrument row).
+        self._series = {"SPY": "US", "VIX": "US"}
+        self._instruments = {
+            "SPY": {
+                "underlying": "SPY",
+                "asset_class": "equity",
+                "instrument": "spot",
+                "currency": "USD",
+                "multiplier": 1.0,
+                "tradable_calendar": "US",
+            },
+        }
 
-    def get_value(self, dataset, date, ticker=None, **params):
+    def get_raw_series(self, dataset, ticker=None, **params):
         return None
-
-    def get_series(self, dataset, start, end, ticker=None, **params):
-        return pd.Series(dtype=float)
 
     def get_holiday_dates(self, code: str) -> frozenset[str]:
         self.holiday_calls.append(code)
@@ -66,6 +81,18 @@ class StubBackend:
                 f"'holidays/{code}.csv'. Check the code for typos or add the file."
             )
         return self._holidays[code]
+
+    def get_series_calendar(self, ticker: str) -> str:
+        try:
+            return self._series[ticker]
+        except KeyError:
+            raise FileNotFoundError(ticker) from None
+
+    def get_instrument_metadata(self, class_ticker: ClassTicker) -> dict:
+        try:
+            return dict(self._instruments[class_ticker.value])
+        except KeyError:
+            raise FileNotFoundError(class_ticker.value) from None
 
 
 DEFAULT_STUB = {
@@ -517,6 +544,35 @@ class TestBackendExtraColumnWarning:
         assert first_line <= matching[0].lineno <= first_line + len(source_lines)
 
 
+class TestIsInstrumentTradable:
+    """``is_instrument_tradable`` resolves the product's calendar."""
+
+    def test_reads_the_tradable_calendar_code(self):
+        prov, stub = _stub_provider()
+        assert prov.is_instrument_tradable(
+            ClassTicker("SPY"), "2024-01-03"
+        ) is True
+        assert prov.is_instrument_tradable(
+            ClassTicker("SPY"), "2024-01-04"
+        ) is False
+        assert stub.holiday_calls == ["US", "US"]
+
+    def test_data_only_series_has_no_tradable_calendar(self):
+        prov, stub = _stub_provider()
+        assert prov._feed.get_series_calendar("VIX") == "US"
+        with pytest.raises(FileNotFoundError):
+            prov.is_instrument_tradable(ClassTicker("VIX"), "2024-01-03")
+
+    def test_integration_with_the_committed_reference_file(self):
+        prov = _csv_provider()
+        assert prov.is_instrument_tradable(
+            ClassTicker("SPY"), "2024-01-04"
+        ) is False
+        assert prov.is_instrument_tradable(
+            ClassTicker("SPY"), "2024-01-03"
+        ) is True
+
+
 class TestIsValidDay:
     def test_business_day_is_valid(self):
         prov, _ = _stub_provider()
@@ -741,3 +797,35 @@ class TestPrevValidDay:
         prov, _ = _stub_provider()
         with pytest.raises(FileNotFoundError):
             prov.prev_valid_day("", "2024-01-03")
+
+
+class TestSharedCalendarPrimitive:
+    """``is_valid_calendar_day`` is shared by provider and ``DataFeed``."""
+
+    def test_weekday_and_membership(self):
+        hol = frozenset({"2024-01-04"})
+        assert is_valid_calendar_day("2024-01-03", hol) is True
+        assert is_valid_calendar_day("2024-01-04", hol) is False
+        assert is_valid_calendar_day("2024-01-06", hol) is False  # Saturday
+
+    def test_provider_all_short_circuits_before_helper(self):
+        prov, stub = _stub_provider()
+        assert prov.is_valid_day(ALL_CODE, "2024-01-06") is True
+        assert stub.holiday_calls == []
+
+    def test_feed_all_short_circuits_before_helper(self, tmp_path):
+        (tmp_path / "series_meta.csv").write_text(
+            "ticker,calendar\nC,all\n"
+        )
+        (tmp_path / "C_eod.csv").write_text(
+            "date,close\n2024-01-06,1.0\n"
+        )
+        backend = CsvBackend(base_dir=str(tmp_path))
+        backend.get_holiday_dates = lambda code: (_ for _ in ()).throw(
+            AssertionError("all must not load holidays")
+        )
+        feed = DataFeed(backend)
+        assert feed.get_value("eod_prices", "2024-01-06", "C") == 1.0
+        assert list(
+            feed.get_series("eod_prices", "2024-01-06", "2024-01-06", "C").index
+        ) == ["2024-01-06"]

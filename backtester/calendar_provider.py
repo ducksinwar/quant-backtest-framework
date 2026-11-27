@@ -16,11 +16,16 @@ from __future__ import annotations
 
 import datetime
 
+from backtester.identifiers import ClassTicker
+
 #: Opaque calendar code meaning "every calendar day is valid".
 ALL_CODE = "all"
 
 #: ``next_valid_day`` gives up after this many days and raises ``RuntimeError``.
 _MAX_LOOKAHEAD_DAYS = 1000
+
+#: Empty holiday set: the weekday-only base calendar used by ``trading_days``.
+_NO_HOLIDAYS: frozenset[str] = frozenset()
 
 
 def _calendar_day(value: str) -> datetime.date:
@@ -34,6 +39,28 @@ def _calendar_day(value: str) -> datetime.date:
     incidental.
     """
     return datetime.date.fromisoformat(str(value)[:10])
+
+
+def _is_base_week_and_not_holiday(
+    day: datetime.date, holidays: frozenset[str]
+) -> bool:
+    """The single source of truth for the Mon-Fri + holiday-exclusion rule.
+
+    Shared by ``is_valid_calendar_day``, ``next_valid_day``, and
+    ``prev_valid_day`` -- and by ``_is_business_day``, which passes an empty
+    holiday set -- to ensure consistent calendar validation across the module.
+    """
+    return day.weekday() < 5 and day.isoformat() not in holidays
+
+
+def is_valid_calendar_day(
+    date: str, holidays: frozenset[str]
+) -> bool:
+    """Mon-Fri, not in *holidays*.  Shared primitive; stateless.
+
+    ``"all"`` (24/7) is short-circuited by callers; this helper never sees it.
+    """
+    return _is_base_week_and_not_holiday(_calendar_day(date), holidays)
 
 
 class CalendarProvider:
@@ -106,10 +133,7 @@ class CalendarProvider:
             return True
 
         holidays = self._feed.get_holiday_dates(holiday_code)
-        day = _calendar_day(date)
-        if day.weekday() >= 5:
-            return False
-        return day.isoformat() not in holidays
+        return is_valid_calendar_day(date, holidays)
 
     def next_valid_day(self, holiday_code: str, date: str) -> str:
         """First valid day strictly after ``date`` for a single code.
@@ -129,7 +153,7 @@ class CalendarProvider:
         current = start_day
         for _ in range(_MAX_LOOKAHEAD_DAYS):
             current = current + datetime.timedelta(days=1)
-            if current.weekday() < 5 and current.isoformat() not in holidays:
+            if _is_base_week_and_not_holiday(current, holidays):
                 return current.isoformat()
 
         raise RuntimeError(
@@ -161,7 +185,7 @@ class CalendarProvider:
         current = start_day
         for _ in range(_MAX_LOOKAHEAD_DAYS):
             current = current - datetime.timedelta(days=1)
-            if current.weekday() < 5 and current.isoformat() not in holidays:
+            if _is_base_week_and_not_holiday(current, holidays):
                 return current.isoformat()
 
         raise RuntimeError(
@@ -170,6 +194,26 @@ class CalendarProvider:
             f"{start_day.isoformat()!r}; the calendar is malformed or "
             f"effectively empty."
         )
+
+    def is_instrument_tradable(
+        self, class_ticker: ClassTicker, date: str
+    ) -> bool:
+        """Whether *class_ticker*'s tradable calendar is open on ``date``.
+
+        ``class_ticker`` is the reference-data key -- the tradable product
+        code: a product root (``ES``), a spot symbol (``SPY``) or an option
+        root; a contract code may currently act as its own class key until
+        futures resolution lands.  The provider stays I/O-free: the product's
+        ``tradable_calendar`` code is resolved through the ``DataFeed`` and
+        the day is then tested with :meth:`is_valid_day`.  A class ticker with
+        no instrument reference row raises ``FileNotFoundError`` -- a
+        data-only series (e.g. VIX) has a data calendar but no tradable
+        calendar.
+        """
+        code = self._feed.get_instrument_metadata(class_ticker)[
+            "tradable_calendar"
+        ]
+        return self.is_valid_day(code, date)
 
 
 # --- module-level helpers ------------------------------------------------
@@ -188,5 +232,9 @@ def _day_strings(start: datetime.date, end: datetime.date) -> list[str]:
 
 
 def _is_business_day(day: str) -> bool:
-    """Mon-Fri test on a normalized ``YYYY-MM-DD`` string."""
-    return _calendar_day(day).weekday() < 5
+    """Mon-Fri test on a normalized ``YYYY-MM-DD`` string.
+
+    Delegates to :func:`_is_base_week_and_not_holiday` with an empty holiday
+    set, so the weekday rule lives in exactly one place.
+    """
+    return _is_base_week_and_not_holiday(_calendar_day(day), _NO_HOLIDAYS)

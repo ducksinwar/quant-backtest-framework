@@ -7,7 +7,7 @@ from backtester.reports._base import BaseReport
 
 
 class MetricsReport(BaseReport):
-    def build(self, summary, trades, leg_data, report_config, output_name,
+    def build(self, summary, trades, structure_data, report_config, output_name,
               fx_series):
         cfg = summary._normalize_config(report_config)
         include = cfg.get("include")
@@ -32,9 +32,9 @@ class MetricsReport(BaseReport):
                 if not label_include:
                     continue
 
-            daily = summary.get_daily_series(leg_data, label)
-            cumulative = summary.get_cumulative_series(leg_data, label)
-            totals = summary.get_trade_totals(leg_data)
+            daily = summary.get_daily_series(structure_data, label)
+            cumulative = summary.get_cumulative_series(structure_data, label)
+            totals = summary.get_trade_totals(structure_data)
 
             row = _compute_metrics_row(
                 daily,

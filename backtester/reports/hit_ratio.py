@@ -6,19 +6,19 @@ from backtester.reports._base import BaseReport
 
 
 class HitRatioReport(BaseReport):
-    def build(self, summary, trades, leg_data, report_config, output_name,
+    def build(self, summary, trades, structure_data, report_config, output_name,
               fx_series):
         cfg = summary._normalize_config(report_config)
         timeframe = cfg.get("timeframe", "yearly")
         include = cfg.get("include")
 
-        totals = summary.get_trade_totals(leg_data)
+        totals = summary.get_trade_totals(structure_data)
         if not totals:
             return {}
 
         seen: set[str] = set()
         rows = []
-        for d in leg_data:
+        for d in structure_data:
             tid = d["trade_id"]
             if tid in seen:
                 continue

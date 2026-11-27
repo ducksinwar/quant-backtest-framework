@@ -17,21 +17,21 @@ With five years as a head of quant at a hedge fund, I know what separates a back
 - **Stateless signals** – signals derive positional awareness from immutable portfolio snapshots, making them fully reproducible and trivially extendable.  
 - **Swappable data backends** – a `DataFeed` fronts a pluggable backend (CSV today); adding SQL or multi‑source data later requires no strategy‑code changes.  
 - **Abstract pricer layer** – equities today, with clean interfaces ready for options / futures / FX.  
-- **Transaction cost separation** – costs are computed post‑simulation from a structure‑level event log; change cost assumptions without re‑running the backtest.  
+- **Transaction cost separation** – costs are computed post‑simulation from the execution log plus `OrderMapping`; change cost assumptions without re‑running the backtest.  
 - **Standard performance reports** – equity curve, trade summary, scalar metrics, periodic metrics, hit ratio, drawdown table, and per‑underlying breakdowns, with optional capital‑based percentage figures.  
-- **Modular, well‑documented code** with 573 unit tests – easy to extend with new instruments or signals.
+- **Modular, well‑documented code** with 579 unit tests – easy to extend with new instruments or signals.
 
 ## Architecture
 
 The framework is built around a daily event loop:
 
-**Data → Pricer → Signal → ActionGroup → (synthesis chain) → OrderGroup → Execution seam → Backtester/Book → Summary & Cost Model**
+**Data → Pricer → Signal → ActionGroup → Synthesis → OrderGroup → Execution seam → Backtester/Book → Summary & Cost Model**
 
 - **DataFeed** abstracts all data access (CSV today, SQL tomorrow).  
 - **Pricers** value instruments via an immutable `Contract` and supply greeks for P&L decomposition.  
-- **Signals** are stateless, emit `ActionGroup` objects (not orders), read market data only through a T-1-clamped `DataView`, and suppress emission on a closed market (`is_tradable`); the loop then runs the synthesis chain and the execution seam.  
+- **Signals** are stateless, emit `ActionGroup` objects (not orders), read market data only through a T-1-clamped `DataView`, and suppress emission on a closed market (`is_tradable`); the loop then runs the synthesis stage and the execution seam. Anything assigned to `BacktestConfig.signal` must expose `synthesis_rules` (`BaseSignal` supplies the empty default, so a bare callable signal is no longer sufficient).  
 - **Backtester** computes daily P&L, executes orders, and records all lifecycle events.  
-- **CostModel** turns those events into a per‑leg cost series; the **Summary** is a thin data coordinator that dispatches report generation through a pluggable `BaseReport` registry, with individual metrics computed by reusable `BaseMetricCalculator` classes.  
+- **CostModel** turns the execution log into a per‑structure cost series; the **Summary** is a thin data coordinator that dispatches report generation through a pluggable `BaseReport` registry, with individual metrics computed by reusable `BaseMetricCalculator` classes.  
 - **FX conversion** – a post‑processing step inside `Summary` (`FxRateProvider` wraps the `DataFeed`), consolidating multi‑currency legs into a configurable base currency via cumulative‑spot conversion; portfolio reports, equity‑curve `fx_<pair>` columns, and per‑underlying local/base/dual output are all supported.  
 
 Everything is fully decoupled – you can swap a pricer, change the cost model, or add a new report without touching the backtester loop.
@@ -45,8 +45,9 @@ backtester/
         data_feed.py            # DataFeed with swappable backends
         csv_backend.py          # CSV backend implementation
         typed_providers/        # Equity price + FX rate providers (Vol/rate/forward curve: future)
+    identifiers.py              # ClassTicker / Ticker typed identifiers
     instruments.py              # Contract and LegState
-    strategy_structure.py       # Atomic leg grouping with event log
+    strategy_structure.py       # Atomic leg grouping (position state)
     pricers/
         base_pricer.py          # Abstract BasePricer
         equity_pricer.py        # EquityPricer (Phase 1)
@@ -54,15 +55,16 @@ backtester/
         base_signal.py          # BaseSignal abstract class
         sma_crossover.py        # SMA crossover example
     trade.py                    # Trade class
-    snapshots.py                # Frozen snapshot dataclasses
+    position_book.py            # T‑1 read model: the position book and its snapshot nodes
     actions.py                  # Action schema (LegSpec/StructureSpec/TradeSpec/Action/ActionGroup)
     orders.py                   # Order schema (Order/OrderLeg/OrderSide/OrderGroup/OrderOutcome)
+    order_mapping.py            # Frozen ownership edges + action/order group pairs
     action_group_log.py         # Append‑only action-group log
     data_view.py                # T‑1‑clamped market‑data view handed to signals
-    position_books.py           # Read‑only T‑1 position book
-    order_assembly.py           # ActionGroup → order assembly (synthesis rules + conversion)
-    execution.py                # Execution seam (ExecutionBackend / SimulatedExecution)
-    execution_log.py            # Write‑once execution log
+    synthesis.py                # Synthesis stage (rules that may only add groups)
+    order_conversion.py         # ActionGroup → order conversion (one OrderGroup per record)
+    execution.py                # Execution seam (ExecutionBackend / SimulatedExecution / ExecutionGroupRecord)
+    execution_log.py            # Append‑only execution-group log (stores the record it is handed)
     backtest_engine.py          # Daily loop orchestrator
     calendar_provider.py        # Trading‑day calendars (union simulation calendar)
     summary.py                  # Thin data coordinator
@@ -83,6 +85,8 @@ examples/
 market_data/
     <TICKER>_eod.csv            # Daily adjusted closes (date, close)
     holidays/<CODE>.csv         # Holiday calendars (header `date`, YYYY-MM-DD rows)
+    instruments.csv             # Instrument reference (identity + tradable calendar)
+    series_meta.csv             # Per-series data calendar (ticker, calendar)
 tests/
     test_calendar_provider.py   # CalendarProvider unit tests
     test_data/holidays/         # Committed holiday fixtures
@@ -122,11 +126,11 @@ If you don’t have a `market_data/` folder yet, create one and place your CSV i
 3. Instantiate the components:
    - `DataFeed` with a `CsvBackend`
    - `EquityPriceProvider` wrapping the feed
-   - `EquityPricer` (pass the optional `ticker_to_calendar_code` mapping to enable calendar validation)
+   - `EquityPricer`
    - `CalendarProvider` (over the same feed)
    - Your `Signal`
-   - `Backtester` config with the signal, asset class config, calendar provider, and optional `ticker_to_calendar_code`; the order-pipeline seams are all optional and default sensibly — `data_feed` (the daily T-1 `DataView`'s source), `order_assembly` (`None` → empty synthesis rule chain), and `execution_backend` (`None` → `SimulatedExecution`)
-   - `CostModel(calculators={"equity": EquityCostCalculator(bps=2.0)})`
+   - `Backtester` config with the signal, `asset_class_configs` keyed by `(asset_class, instrument)`, and the calendar provider; `data_feed` supplies both the daily T-1 `DataView` and the instrument reference lookup. Synthesis rules are declared by the signal (`signal.synthesis_rules`, empty by default — the engine reads the attribute directly); the only optional pipeline seam is `execution_backend` (`None` → `SimulatedExecution`)
+   - `CostModel(calculators={("equity", "spot"): EquityCostCalculator(bps=2.0)})`
 4. Run `backtester.run()` and pass the resulting `trade_history` to `Summary` for reports.
 
 See `examples/sma_crossover_example.py` for a complete, working template.
@@ -156,7 +160,7 @@ If you’re evaluating this project as a hiring manager, that file will give you
 ```bash
 pytest
 ```
-573 unit tests cover `Contract`/`LegState`, `DataFeed`, `Pricers`, `Trade`, `StrategyStructure`, `CostModel`, `Backtester`, `CalendarProvider`, `Summary`, `Signals`, the action/synthesis pipeline, and the execution seam.
+608 unit tests cover `Contract`/`LegState`, `DataFeed`, `Pricers`, `Trade`, `StrategyStructure`, `CostModel`, `Backtester`, `CalendarProvider`, `Summary`, `Signals`, the action/synthesis pipeline, and the execution seam.
 
 ## Contributing
 

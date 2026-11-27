@@ -3,99 +3,104 @@ import dataclasses
 import pytest
 
 from backtester.execution import (
+    ExecutionGroupRecord,
     ExecutionOutcome,
-    ExecutionReport,
     LegFill,
 )
-from backtester.execution_log import ExecutionLog, ExecutionRecord
-from backtester.orders import OrderOutcome
+from backtester.execution_log import ExecutionGroupLog
+from backtester.identifiers import ClassTicker, Ticker
+from backtester.instruments import Contract
+from backtester.orders import Order, OrderGroup, OrderLeg, OrderOutcome, OrderSide
 
 
-def _report(**kw):
+def _fill(ticker="SPY", size=5.0, price=100.0):
+    return LegFill(
+        contract=Contract(
+            class_ticker=ClassTicker(ticker),
+            ticker=Ticker(ticker),
+            asset_class="equity",
+        ),
+        signed_size=size,
+        price=price,
+    )
+
+
+def _order(order_id="o1"):
+    return Order(
+        order_id=order_id,
+        legs=(
+            OrderLeg(
+                side=OrderSide.BUY,
+                quantity=1.0,
+                contract=Contract(
+                    class_ticker=ClassTicker("SPY"),
+                    ticker=Ticker("SPY"),
+                    asset_class="equity",
+                ),
+            ),
+        ),
+    )
+
+
+def _record(order_group_id="g1", **kw):
+    order = _order()
     base = dict(
-        order_id="o1", action_id="a1", order_group_id="g1",
-        action_group_id="i1", date="2024-01-02",
-        outcome=ExecutionOutcome.FILLED, probe_status=OrderOutcome.FILLED,
-        fill_time="2024-01-02", fills=(LegFill("SPY", 5.0, 100.0),),
+        order_group=OrderGroup(
+            order_group_id=order_group_id, orders=(order,)
+        ),
+        date="2024-01-02",
+        outcome=ExecutionOutcome.FILLED,
+        probe_status={order.order_id: OrderOutcome.FILLED},
+        fills={order.order_id: (_fill(),)},
     )
     base.update(kw)
-    return ExecutionReport(**base)
+    return ExecutionGroupRecord(**base)
 
 
-class TestExecutionLog:
-    def test_append_mints_fill_id_on_fill(self):
-        log = ExecutionLog()
-        rec = log.append(_report())
-        assert rec.fill_id and len(rec.fill_id) == 32
-        assert rec.status == "FILLED"
-        assert log.record_for_fill(rec.fill_id) is rec
+class TestExecutionGroupLog:
+    def test_append_returns_the_record_it_was_handed(self):
+        input_record = _record()
+        rec = ExecutionGroupLog().append(input_record)
+        assert rec is input_record
+        assert isinstance(rec, ExecutionGroupRecord)
+        assert rec.order_group.order_group_id == "g1"
+        assert rec.outcome is ExecutionOutcome.FILLED
 
-    def test_append_respects_a_supplied_fill_id(self):
-        log = ExecutionLog()
-        rec = log.append(_report(fill_id="broker-confirm-7"))
-        assert rec.fill_id == "broker-confirm-7"
-        assert log.record_for_fill("broker-confirm-7") is rec
-
-    def test_blocked_record_has_no_fill_id(self):
-        rec = ExecutionLog().append(_report(
-            outcome=ExecutionOutcome.BLOCKED, fill_id=None,
-            fill_time=None, fills=(), blocked_code="DATA_MISSING",
+    def test_blocked_record_carries_blocked_detail(self):
+        rec = ExecutionGroupLog().append(_record(
+            outcome=ExecutionOutcome.BLOCKED,
+            fills={},
+            probe_status={"o1": OrderOutcome.BLOCKED},
+            blocked_code="DATA_MISSING",
         ))
-        assert rec.fill_id is None
-        assert rec.status == "BLOCKED" and rec.blocked_code == "DATA_MISSING"
+        assert rec.outcome is ExecutionOutcome.BLOCKED
+        assert rec.blocked_code == "DATA_MISSING"
+        assert rec.fills == {}
 
-    def test_blocked_report_with_a_fill_id_is_rejected(self):
-        with pytest.raises(ValueError, match="must not carry a fill_id"):
-            ExecutionLog().append(_report(
-                outcome=ExecutionOutcome.BLOCKED, fill_id="x",
-            ))
-
-    def test_append_rejects_non_report(self):
+    def test_append_rejects_a_non_record(self):
         with pytest.raises(TypeError):
-            ExecutionLog().append(object())
+            ExecutionGroupLog().append(object())
 
     def test_record_is_write_once(self):
-        rec = ExecutionLog().append(_report())
+        rec = ExecutionGroupLog().append(_record())
         with pytest.raises(dataclasses.FrozenInstanceError):
-            rec.status = "BLOCKED"
+            rec.outcome = ExecutionOutcome.BLOCKED
 
-    def test_one_record_per_event_and_order_may_recur(self):
-        log = ExecutionLog()
-        a = log.append(_report(fills=(LegFill("SPY", 5.0, 100.0),)))
-        b = log.append(_report(fills=(LegFill("SPY", -5.0, 101.0),)))
-        assert len(log) == 2 and list(log) == [a, b]
-        assert a.execution_id != b.execution_id
-        assert a.fill_id != b.fill_id
-        assert log.records_for_order("o1") == (a, b)
-        assert log.records == (a, b)
+    def test_one_record_per_group_and_duplicate_group_is_rejected(self):
+        log = ExecutionGroupLog()
+        a = log.append(_record(order_group_id="g1"))
+        assert len(log) == 1 and list(log) == [a]
+        with pytest.raises(RuntimeError, match="written once"):
+            log.append(_record(order_group_id="g1"))
 
-    def test_linkage_action_group_order_fill(self):
-        log = ExecutionLog()
-        rec = log.append(_report(action_group_id="i9", order_id="o9"))
-        assert rec.action_group_id == "i9"
-        assert rec.order_id == "o9"
-        assert rec.fill_id is not None
-        assert log.record_for_fill(rec.fill_id).action_group_id == "i9"
+    def test_indexed_by_group(self):
+        log = ExecutionGroupLog()
+        rec = log.append(_record(order_group_id="g9"))
+        assert log.record_for_group("g9") is rec
+        assert log.record_for_group("missing") is None
 
-    def test_record_fields_are_carried_from_the_report(self):
-        rec = ExecutionLog().append(_report(
-            action_id="a9", order_group_id="g9",
-            fees=None, internal_transfer=None,
-        ))
-        assert isinstance(rec, ExecutionRecord)
-        assert rec.action_id == "a9"
-        assert rec.order_group_id == "g9"
-        assert rec.fees is None
-        assert rec.internal_transfer is None
-
-    def test_group_atomicity_fields_are_carried(self):
-        rec = ExecutionLog().append(_report(
-            outcome=ExecutionOutcome.BLOCKED, fill_time=None, fills=(),
-            blocked_code="GROUP_ATOMICITY",
-            probe_status=OrderOutcome.FILLED,
-            blocked_by="GROUP_ATOMICITY:o2",
-        ))
-        assert rec.status == "BLOCKED"
-        assert rec.probe_status is OrderOutcome.FILLED
-        assert rec.blocked_by == "GROUP_ATOMICITY:o2"
-        assert rec.blocked_code == "GROUP_ATOMICITY"
+    def test_records_snapshot_carries_orders_and_fills(self):
+        rec = ExecutionGroupLog().append(_record())
+        assert rec.order_group.orders[0].order_id == "o1"
+        assert rec.fills["o1"][0].contract.ticker == Ticker("SPY")
+        assert rec.fills["o1"][0].signed_size == 5.0

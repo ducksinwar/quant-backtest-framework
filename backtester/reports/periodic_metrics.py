@@ -9,7 +9,7 @@ _EXCLUDED_METRICS = {"hit_ratio"}
 
 
 class PeriodicMetricsReport(BaseReport):
-    def build(self, summary, trades, leg_data, report_config, output_name,
+    def build(self, summary, trades, structure_data, report_config, output_name,
               fx_series):
         cfg = summary._normalize_config(report_config)
         include = cfg.get("include")
@@ -60,8 +60,8 @@ class PeriodicMetricsReport(BaseReport):
         cum_cache: dict[str, pd.Series] = {}
         for label in ("gross", "net"):
             if needs[label]:
-                daily_cache[label] = summary.get_daily_series(leg_data, label)
-                cum_cache[label] = summary.get_cumulative_series(leg_data, label)
+                daily_cache[label] = summary.get_daily_series(structure_data, label)
+                cum_cache[label] = summary.get_cumulative_series(structure_data, label)
 
         rows = []
         for period in unique_periods:
@@ -88,7 +88,7 @@ class PeriodicMetricsReport(BaseReport):
                     .fillna(0.0)
                 )
                 cum_period = cum_period - cum_period.iloc[0]
-                totals = summary.get_trade_totals(leg_data)
+                totals = summary.get_trade_totals(structure_data)
 
                 label_include = want.get(f"{label}_label_include")
                 metrics_row = _compute_metrics_row(
@@ -112,7 +112,7 @@ class PeriodicMetricsReport(BaseReport):
             cum_full = cum_cache.get(label)
             if daily_full is None or daily_full.empty:
                 continue
-            totals = summary.get_trade_totals(leg_data)
+            totals = summary.get_trade_totals(structure_data)
             label_include = want.get(f"{label}_label_include")
             metrics_row = _compute_metrics_row(
                 daily_full, cum_full, totals, summary.capital,

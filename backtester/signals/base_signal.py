@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Callable
 
 from backtester.action_group_log import ActionGroupLog
 from backtester.actions import ActionGroup
 from backtester.calendar_provider import CalendarProvider
 from backtester.data_view import DataView
-from backtester.position_books import PositionBook
+from backtester.identifiers import ClassTicker
+from backtester.position_book import PositionBook
 
 
 class BaseSignal(ABC):
@@ -18,7 +20,7 @@ class BaseSignal(ABC):
     the T-1-clamped :class:`DataView`, its emission history through the
     :class:`ActionGroupLog` and its positions through the
     :class:`PositionBook`; it returns :class:`ActionGroup` objects.  It must not
-    build orders (the order-assembly stage does that) and must not set
+    build orders (the conversion stage does that) and must not set
     ``action_group_id`` / ``emission_date`` (the log stamps both at emission).
 
     A signal is calendar-aware **only for tradability**: it never rejects an
@@ -32,40 +34,35 @@ class BaseSignal(ABC):
     needed, is added at the §10 ingestion boundary (``StrategyRun``), not here.
     """
 
+    #: Synthesis rules this strategy declares, in the order they should run —
+    #: that order is the only ordering contract; there is no registry or
+    #: canonical tuple.  An empty tuple (the default) means no mechanical
+    #: synthesis.  A rule is stateless.  The engine reads this attribute
+    #: directly, so a subclass that misspells an override keeps the empty
+    #: default and runs no rules — declare it here.
+    synthesis_rules: tuple[Callable, ...] = ()
+
     def __init__(
         self,
         *,
         calendar_provider: CalendarProvider | None = None,
-        ticker_to_calendar_code: dict[str, str] | None = None,
     ) -> None:
         self._calendar = calendar_provider
-        self._ticker_to_calendar_code = dict(ticker_to_calendar_code or {})
 
-    def is_tradable(self, date: str, tickers: list[str]) -> bool:
-        """True iff every ticker's market is open on ``date``.
+    def is_tradable(
+        self, date: str, class_tickers: list[ClassTicker]
+    ) -> bool:
+        """True iff every class ticker's calendar is open on ``date``.
 
-        Unmapped tickers: **fail-closed** when a provider is configured -- a
-        ticker with no calendar code raises ``ValueError`` rather than being
-        treated as tradable.  Fail-closed is what keeps ``stderr == 0``: a
-        silently-passed unmapped ticker could emit on a closed market and
-        produce an execution-side data warning.  A missing code is a
-        configuration error and must fail loudly.
-
-        With no ``calendar_provider`` (the default) the signal is
-        calendar-blind: every date is tradable and the mapping is not consulted.
-        The mapping is copied at construction.
+        The tradable calendar is reference data, resolved per tradable product
+        by ``CalendarProvider.is_instrument_tradable``.  A class ticker with
+        no instrument reference row fails loudly (fail-closed).  With no
+        provider the signal is calendar-blind and every date is tradable.
         """
         if self._calendar is None:
             return True
-        for ticker in tickers:
-            code = self._ticker_to_calendar_code.get(ticker)
-            if code is None:
-                raise ValueError(
-                    f"no calendar code for ticker {ticker!r}: a signal "
-                    f"constructed with a calendar provider must map every "
-                    f"ticker it trades (fail-closed)"
-                )
-            if not self._calendar.is_valid_day(code, date):
+        for class_ticker in class_tickers:
+            if not self._calendar.is_instrument_tradable(class_ticker, date):
                 return False
         return True
 

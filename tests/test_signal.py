@@ -8,15 +8,15 @@ import pytest
 from backtester.action_group_log import ActionGroupLog
 from backtester.actions import ActionGroup, ActionType, PROVENANCE_SIGNAL, Side
 from backtester.data_view import DataView
-from backtester.position_books import PositionBooks
-from backtester.signals.base_signal import BaseSignal
-from backtester.signals.sma_crossover import SMACrossoverSignal
-from backtester.snapshots import (
+from backtester.identifiers import ClassTicker, Ticker
+from backtester.position_book import (
     LegSnapshot,
-    PortfolioState,
+    PositionBook,
     StructureSnapshot,
     TradeSnapshot,
 )
+from backtester.signals.base_signal import BaseSignal
+from backtester.signals.sma_crossover import SMACrossoverSignal
 
 
 def _position_book(ticker="SPY", trade_id="trade_1", structure_id="S1", size=100.0):
@@ -30,8 +30,7 @@ def _position_book(ticker="SPY", trade_id="trade_1", structure_id="S1", size=100
     )
     structure = StructureSnapshot(legs=(leg,), structure_id=structure_id)
     trade = TradeSnapshot(trade_id=trade_id, structures=(structure,))
-    state = PortfolioState(date="2024-06-14", trades=(trade,))
-    return PositionBooks(state, ()).full()
+    return PositionBook(date="2024-06-14", trades=(trade,))
 
 
 class TestBaseSignal:
@@ -54,10 +53,7 @@ class TestBaseSignal:
                 return []
 
         assert MySignal() is not MySignal()
-        assert set(vars(MySignal())) == {
-            "_calendar",
-            "_ticker_to_calendar_code",
-        }
+        assert set(vars(MySignal())) == {"_calendar"}
 
     def test_the_signal_interface_is_generate_action_groups(self):
         assert hasattr(BaseSignal, "generate_action_groups")
@@ -67,13 +63,26 @@ class TestBaseSignal:
 
 
 class _StubCalendar:
-    """``is_valid_day`` over an explicit ``(code, date)`` closed set."""
+    """``is_instrument_tradable`` over an explicit ``(ticker, date)`` set.
+
+    The set is declared with plain symbols and normalized to class tickers at
+    this boundary, so the cases read as the market names they constrain.
+    """
 
     def __init__(self, closed=()):
-        self.closed = set(closed)
+        self.closed = {(ClassTicker(ticker), date) for ticker, date in closed}
 
-    def is_valid_day(self, code, date):
-        return (code, date) not in self.closed
+    def is_instrument_tradable(self, class_ticker, date):
+        return (class_ticker, date) not in self.closed
+
+
+class _RaisingCalendar:
+    """Stands in for a provider whose reference row is missing (fail-loud)."""
+
+    def is_instrument_tradable(self, class_ticker, date):
+        raise FileNotFoundError(
+            f"No instrument reference row: {class_ticker.value!r}"
+        )
 
 
 class _TradableSignal(BaseSignal):
@@ -84,45 +93,36 @@ class _TradableSignal(BaseSignal):
 class TestIsTradable:
     def test_is_calendar_blind_without_a_provider(self):
         signal = _TradableSignal()
-        assert signal.is_tradable("2024-06-15", ["SPY"]) is True
+        assert signal.is_tradable("2024-06-15", [ClassTicker("SPY")]) is True
 
     def test_open_day_is_tradable(self):
-        signal = _TradableSignal(
-            calendar_provider=_StubCalendar(),
-            ticker_to_calendar_code={"SPY": "US"},
-        )
-        assert signal.is_tradable("2024-06-14", ["SPY"]) is True
+        signal = _TradableSignal(calendar_provider=_StubCalendar())
+        assert signal.is_tradable("2024-06-14", [ClassTicker("SPY")]) is True
 
     def test_closed_day_is_not_tradable(self):
         signal = _TradableSignal(
-            calendar_provider=_StubCalendar({("US", "2024-06-14")}),
-            ticker_to_calendar_code={"SPY": "US"},
+            calendar_provider=_StubCalendar({("SPY", "2024-06-14")})
         )
-        assert signal.is_tradable("2024-06-14", ["SPY"]) is False
+        assert signal.is_tradable("2024-06-14", [ClassTicker("SPY")]) is False
 
     def test_every_ticker_must_be_open(self):
         signal = _TradableSignal(
-            calendar_provider=_StubCalendar({("HK", "2024-06-14")}),
-            ticker_to_calendar_code={"SPY": "US", "2800.HK": "HK"},
+            calendar_provider=_StubCalendar({("2800.HK", "2024-06-14")})
         )
-        assert signal.is_tradable("2024-06-14", ["SPY", "2800.HK"]) is False
+        assert signal.is_tradable(
+            "2024-06-14", [ClassTicker("SPY"), ClassTicker("2800.HK")]
+        ) is False
 
-    def test_unmapped_ticker_fails_closed(self):
-        signal = _TradableSignal(
-            calendar_provider=_StubCalendar(),
-            ticker_to_calendar_code={"SPY": "US"},
-        )
-        with pytest.raises(ValueError, match="no calendar code"):
-            signal.is_tradable("2024-06-14", ["QQQ"])
+    def test_missing_reference_row_fails_loud(self):
+        signal = _TradableSignal(calendar_provider=_RaisingCalendar())
+        with pytest.raises(FileNotFoundError):
+            signal.is_tradable("2024-06-14", [ClassTicker("QQQ")])
 
-    def test_the_mapping_is_copied(self):
-        mapping = {"SPY": "US"}
-        signal = _TradableSignal(
-            calendar_provider=_StubCalendar(),
-            ticker_to_calendar_code=mapping,
-        )
-        mapping["SPY"] = "HK"
-        assert signal.is_tradable("2024-06-14", ["SPY"]) is True
+    def test_calendar_blind_branch_is_preserved(self):
+        signal = _TradableSignal()
+        assert signal.is_tradable(
+            "2024-06-15", [ClassTicker("SPY"), ClassTicker("QQQ")]
+        ) is True
 
 
 class TestSMACrossoverSignal:
@@ -145,12 +145,9 @@ class TestSMACrossoverSignal:
 
     @pytest.fixture
     def flat_book(self):
-        return PositionBooks().full()
+        return PositionBook()
 
     def make_price_series(self, prices, end_date="2024-06-14"):
-        # The series must end at (or within max_staleness_days of) the view's
-        # cutoff: ``reference_price`` is bounded, so a months-old fixture would
-        # now correctly resolve to ``None`` rather than a stale price.
         dates = pd.date_range(end=end_date, periods=len(prices), freq="B")
         dates_str = [d.strftime("%Y-%m-%d") for d in dates]
         return pd.Series(prices, index=dates_str)
@@ -166,9 +163,22 @@ class TestSMACrossoverSignal:
         """A series whose short SMA ends below its long SMA."""
         return self.make_price_series([500] * 30 + [100] * 30)
 
-    def make_view(self, feed, series, date="2024-06-15"):
-        feed.get_series.return_value = series
-        feed.get_value.return_value = 500.0
+    def make_view(self, feed, series, price_series=None, date="2024-06-15"):
+        """Alpha reads a bounded ``get_series`` window; sizing reads the feed's
+        point lookup, so no dense series is built for the reference price."""
+        if price_series is None:
+            price_series = series
+        feed.get_series.side_effect = (
+            lambda dataset, start, end, ticker=None, **p: series
+        )
+
+        def latest(dataset, cutoff, ticker, **params):
+            sliced = price_series.loc[:cutoff].dropna()
+            if sliced.empty:
+                return None, None
+            return float(sliced.iloc[-1]), str(sliced.index[-1])
+
+        feed.get_latest_observation.side_effect = latest
         return DataView(feed, date=date, cutoff="2024-06-14")
 
     def test_signal_holds_no_market_data_feed(self, signal):
@@ -200,11 +210,16 @@ class TestSMACrossoverSignal:
 
         structure = action.spec.structures[0]
         leg = structure.legs[0]
-        assert leg.contract_spec.ticker == "SPY"
-        assert leg.contract_spec.asset_class == "equity"
-        assert leg.contract_spec.currency == "USD"
+        assert leg.contract_spec.ticker == Ticker("SPY")
+        assert leg.contract_spec.asset_class is None
+        assert leg.contract_spec.currency is None
         assert leg.side is Side.LONG
-        assert leg.size == int(100_000.0 / 500.0)
+        last = self.rising_series().dropna().iloc[-1]
+        assert leg.size == 100_000.0 / last
+        assert (
+            structure.reference_price_date
+            == self.rising_series().index[-1]
+        )
 
     def test_entry_tags_ride_the_trade_spec(
         self, signal, feed, action_group_log, flat_book
@@ -231,8 +246,8 @@ class TestSMACrossoverSignal:
 
         signal.generate_action_groups(view, action_group_log, flat_book)
 
-        # The first read is the alpha lookback; sizing's last-valid-day
-        # resolution may add a later series read for an unmapped ticker.
+        # The first read is the alpha lookback; sizing resolves through the
+        # feed's point lookup, not a series read.
         args = feed.get_series.call_args_list[0].args
         expected_start = (
             pd.Timestamp("2024-06-15") - pd.Timedelta(days=120)
@@ -244,18 +259,20 @@ class TestSMACrossoverSignal:
     ):
         """Sizing is fractional and reads the T-1 reference close."""
         series = self.rising_series()
-        view = self.make_view(feed, series)
-        feed.get_value.return_value = 250.0
+        priced = self.make_price_series([100.0] * 29 + [250.0])
+        view = self.make_view(feed, series, price_series=priced)
 
         group = signal.generate_action_groups(
             view, action_group_log, flat_book
         )[0]
 
         assert group.actions[0].spec.structures[0].legs[0].size == 400.0
-        # Sizing reads the T-1 reference close through the bounded staleness
-        # resolution: last observable row <= cutoff, within the 7-day bound.
-        feed.get_value.assert_called_once_with(
-            "eod_prices", series.index[-1], "SPY"
+        assert (
+            group.actions[0].spec.structures[0].reference_price_date
+            == priced.index[-1]
+        )
+        feed.get_latest_observation.assert_called_with(
+            "eod_prices", "2024-06-14", "SPY"
         )
 
     def _gated_signal(self, closed):
@@ -265,24 +282,24 @@ class TestSMACrossoverSignal:
             tickers=["SPY"],
             notional=100_000.0,
             calendar_provider=_StubCalendar(closed),
-            ticker_to_calendar_code={"SPY": "US"},
         )
 
     def test_no_emission_on_a_closed_market_day(
         self, feed, action_group_log, flat_book
     ):
-        signal = self._gated_signal({("US", "2024-06-15")})
+        signal = self._gated_signal({("SPY", "2024-06-15")})
         view = self.make_view(feed, self.rising_series())
 
         assert signal.generate_action_groups(
             view, action_group_log, flat_book
         ) == []
         feed.get_series.assert_not_called()
+        feed.get_latest_observation.assert_not_called()
 
     def test_an_unwind_is_suppressed_on_a_closed_market_day(
         self, feed, action_group_log
     ):
-        signal = self._gated_signal({("US", "2024-06-15")})
+        signal = self._gated_signal({("SPY", "2024-06-15")})
         view = self.make_view(feed, self.falling_series())
 
         assert signal.generate_action_groups(
@@ -302,12 +319,24 @@ class TestSMACrossoverSignal:
     def test_no_entry_when_the_price_is_missing(
         self, signal, feed, action_group_log, flat_book
     ):
-        view = self.make_view(feed, self.rising_series())
-        feed.get_value.return_value = None
+        series = self.rising_series()
+        no_price = pd.Series(
+            [float("nan")] * 5, index=series.index[-5:]
+        )
+        view = self.make_view(feed, series, price_series=no_price)
 
         assert signal.generate_action_groups(
             view, action_group_log, flat_book
         ) == []
+
+    def test_unwind_group_carries_no_structure(
+        self, signal, feed, action_group_log
+    ):
+        view = self.make_view(feed, self.falling_series())
+        group = signal.generate_action_groups(
+            view, action_group_log, _position_book()
+        )[0]
+        assert group.actions[0].spec is None
 
     def test_unwind_group_when_short_below_long_and_in_position(
         self, signal, feed, action_group_log
@@ -338,6 +367,21 @@ class TestSMACrossoverSignal:
 
         assert group.actions[0].type is ActionType.UNWIND
         assert group.actions[0].structure_id == "S1"
+
+    def test_a_ticker_held_twice_makes_the_exit_raise(
+        self, signal, feed, action_group_log
+    ):
+        """The signal's premise is one holding per ticker; two is a bug."""
+        first = _position_book(trade_id="trade_1", structure_id="S1")
+        second = _position_book(trade_id="trade_2", structure_id="S2")
+        book = PositionBook(
+            date="2024-06-14",
+            trades=first.trades + second.trades,
+        )
+        view = self.make_view(feed, self.falling_series())
+
+        with pytest.raises(RuntimeError, match=r"'SPY' has 2 holdings"):
+            signal.generate_action_groups(view, action_group_log, book)
 
     def test_no_group_when_above_and_in_position(
         self, signal, feed, action_group_log
@@ -404,7 +448,7 @@ class TestSMACrossoverSignal:
         )
 
         assert [
-            g.actions[0].spec.structures[0].legs[0].contract_spec.ticker
+            g.actions[0].spec.structures[0].legs[0].contract_spec.ticker.value
             for g in groups
         ] == ["SPY", "QQQ"]
 

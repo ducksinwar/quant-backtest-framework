@@ -6,12 +6,12 @@ from backtester.reports._base import BaseReport
 
 
 class TradeSummaryReport(BaseReport):
-    def build(self, summary, trades, leg_data, report_config, output_name,
+    def build(self, summary, trades, structure_data, report_config, output_name,
               fx_series):
         cfg = summary._normalize_config(report_config)
         include = cfg.get("include")
 
-        totals = summary.get_trade_totals(leg_data)
+        totals = summary.get_trade_totals(structure_data)
 
         rows = []
         for trade in trades:
@@ -20,7 +20,7 @@ class TradeSummaryReport(BaseReport):
             cost_total = tt["cost"]
             net_total = tt["net"]
 
-            trade_legs = [d for d in leg_data if d["trade_id"] == trade.trade_id]
+            trade_structures = [d for d in structure_data if d["trade_id"] == trade.trade_id]
 
             row = {}
             row["trade_id"] = trade.trade_id
@@ -41,8 +41,8 @@ class TradeSummaryReport(BaseReport):
             if include is None or "tags" in include:
                 row["tags"] = ",".join(trade.tags) if trade.tags else ""
             if include is None or "underlying" in include:
-                tickers = sorted({d["ticker"] for d in trade_legs})
-                row["underlying"] = ",".join(tickers)
+                underlyings = sorted({d["underlying"] for d in trade_structures})
+                row["underlying"] = ",".join(underlyings)
             if include is None or "gross_pnl" in include:
                 row["gross_pnl"] = gross_total
             if include is None or "cost" in include:

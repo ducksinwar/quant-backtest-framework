@@ -20,20 +20,22 @@ from backtester.actions import (
     StructureSpec,
     TradeSpec,
 )
-from backtester.execution_log import ExecutionLog
-from backtester.orders import OrderOutcome
-from backtester.position_books import Holding, PositionBook, PositionBooks
-from backtester.snapshots import (
+from backtester.execution import ExecutionOutcome
+from backtester.execution_log import ExecutionGroupLog
+from backtester.identifiers import ClassTicker, Ticker
+from backtester.position_book import (
+    Holding,
     LegSnapshot,
-    PortfolioState,
+    PositionBook,
     StructureSnapshot,
-    TradeRecord,
     TradeSnapshot,
 )
 
 
 def _spec(ticker="SPY", **kwargs):
-    return ContractSpec(ticker=ticker, **kwargs)
+    return ContractSpec(
+        class_ticker=ClassTicker(ticker), ticker=Ticker(ticker), **kwargs
+    )
 
 
 def _leg(ticker="SPY", side=Side.LONG, size=1.0, tags=()):
@@ -62,8 +64,8 @@ def _unwind_group(structure_id=None, trade_id=None):
     )
 
 
-def _snapshot(trade_id="T1", structure_id="S1", ticker="SPY", size=100.0):
-    leg = LegSnapshot(
+def _snapshot_leg(ticker="SPY", size=100.0):
+    return LegSnapshot(
         ticker=ticker,
         asset_class="equity",
         size=size,
@@ -71,9 +73,13 @@ def _snapshot(trade_id="T1", structure_id="S1", ticker="SPY", size=100.0):
         current_price=105.0,
         leg_id="L1",
     )
+
+
+def _snapshot(trade_id="T1", structure_id="S1", ticker="SPY", size=100.0):
+    leg = _snapshot_leg(ticker, size)
     structure = StructureSnapshot(legs=(leg,), structure_id=structure_id)
     trade = TradeSnapshot(trade_id=trade_id, structures=(structure,))
-    return PortfolioState(date="2024-01-05", trades=(trade,))
+    return PositionBook(date="2024-01-05", trades=(trade,))
 
 
 class TestActionTypeAndSide:
@@ -104,25 +110,60 @@ class TestContractSpec:
 
     def test_requires_a_non_empty_ticker(self):
         with pytest.raises(ValueError):
-            ContractSpec(ticker="")
+            ContractSpec(
+                class_ticker=ClassTicker("SPY"), ticker=Ticker("")
+            )
+        with pytest.raises(ValueError):
+            ContractSpec(
+                class_ticker=ClassTicker(""), ticker=Ticker("SPY")
+            )
+
+    def test_advisory_hints_default_to_none(self):
+        spec = ContractSpec(
+            class_ticker=ClassTicker("ES"), ticker=Ticker("ES")
+        )
+        assert spec.underlying is None
+        assert spec.asset_class is None
+        assert spec.instrument is None
+        assert spec.multiplier is None
+        assert spec.currency is None
 
     def test_params_preserve_insertion_order(self):
         spec = ContractSpec(
-            ticker="SPX",
+            class_ticker=ClassTicker("SPX"), ticker=Ticker("SPX"),
             params=(("strike", 5000), ("expiry", "2025-12-19")),
         )
         assert list(spec.param_dict) == ["strike", "expiry"]
 
     @pytest.mark.parametrize(
-        "key", ["ticker", "size", "tags", "asset_class", "structure_id"]
+        "key",
+        [
+            "class_ticker",
+            "ticker",
+            "size",
+            "tags",
+            "asset_class",
+            "structure_id",
+            "underlying",
+            "instrument",
+            "currency",
+            "multiplier",
+            "leg_id",
+        ],
     )
     def test_reserved_leg_dict_keys_are_rejected_in_params(self, key):
         with pytest.raises(ValueError, match="reserved leg-dict key"):
-            ContractSpec(ticker="SPY", params=((key, 1),))
+            ContractSpec(
+                class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+                params=((key, 1),),
+            )
 
     def test_params_must_be_pairs(self):
         with pytest.raises(TypeError):
-            ContractSpec(ticker="SPY", params=[("strike", 1)])
+            ContractSpec(
+                class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+                params=[("strike", 1)],
+            )
 
 
 class TestLegSpecSignMapping:
@@ -166,6 +207,15 @@ class TestSpecObjects:
 
     def test_structure_tags_normalised(self):
         assert StructureSpec(legs=(), tags=["a"]).tags == ("a",)
+
+    def test_reference_price_date_defaults_to_none_and_is_carried(self):
+        assert StructureSpec(legs=()).reference_price_date is None
+        assert (
+            StructureSpec(
+                legs=(), reference_price_date="2024-01-03"
+            ).reference_price_date
+            == "2024-01-03"
+        )
 
     def test_trade_spec_structures_must_hold_structure_specs(self):
         with pytest.raises(TypeError, match="StructureSpec"):
@@ -350,90 +400,74 @@ class TestActionGroup:
 
 class TestSchemaOnlyRecords:
     def test_action_group_record_wraps_a_group(self):
-        group = _group((_action(type=ActionType.UNWIND),))
-        record = ActionGroupRecord(action_group=group, action_ids=("a1",))
-        assert record.order_ids == ()
-        assert record.order_outcomes == ()
-        assert record.group_note is None
+        group = _group((_action(type=ActionType.UNWIND, action_id="a1"),))
+        record = ActionGroupRecord(action_group=group)
+        assert record.outcome is None
+        assert record.per_action_fill_status == {}
 
 
 class TestActionGroupRecord:
     def _record(self):
-        group = _group((_action(type=ActionType.UNWIND),))
-        return ActionGroupRecord(action_group=group, action_ids=("a1",))
+        group = _group((_action(type=ActionType.UNWIND, action_id="a1"),))
+        return ActionGroupRecord(action_group=group)
 
-    def test_action_ids_must_be_parallel_to_actions(self):
+    def test_an_unstamped_action_is_refused(self):
         group = _group((_action(type=ActionType.UNWIND),))
-        with pytest.raises(ValueError, match="parallel"):
-            ActionGroupRecord(action_group=group, action_ids=())
+        with pytest.raises(ValueError, match="unstamped action"):
+            ActionGroupRecord(action_group=group)
 
     def test_action_ids_are_read_only(self):
         record = self._record()
         with pytest.raises(AttributeError):
             record.action_ids = ("a2",)
 
-    def test_order_ids_and_outcomes_are_read_only(self):
+    def test_outcome_and_fill_status_are_read_only(self):
         record = self._record()
         with pytest.raises(AttributeError):
-            record.order_ids = ("o2",)
+            record.outcome = ExecutionOutcome.FILLED
         with pytest.raises(AttributeError):
-            record.order_outcomes = (OrderOutcome.FILLED,)
+            record.per_action_fill_status = {}
 
     def test_finalize_is_write_once(self):
         record = self._record()
-        record.finalize(("o1",), (OrderOutcome.FILLED,))
+        record.finalize(ExecutionOutcome.FILLED, {"a1": {}})
         with pytest.raises(RuntimeError, match="write-once"):
-            record.finalize(("o2",), (OrderOutcome.FILLED,))
+            record.finalize(ExecutionOutcome.FILLED, {"a1": {}})
 
-    def test_requires_at_least_one_order_id(self):
+    def test_requires_an_execution_outcome(self):
         record = self._record()
-        with pytest.raises(ValueError, match="at least one order_id"):
-            record.finalize((), ())
+        with pytest.raises(TypeError, match="ExecutionOutcome"):
+            record.finalize("FILLED", {"a1": {}})
 
-    def test_requires_parallel_order_outcomes(self):
+    def test_filled_requires_every_action_key(self):
         record = self._record()
-        with pytest.raises(ValueError, match="parallel to order_ids"):
-            record.finalize(
-                ("o1",),
-                (OrderOutcome.FILLED, OrderOutcome.FILLED),
-            )
+        with pytest.raises(ValueError, match="key every action_id"):
+            record.finalize(ExecutionOutcome.FILLED, {})
 
-    def test_requires_order_outcome_values(self):
+    def test_blocked_requires_an_empty_fill_status(self):
         record = self._record()
-        with pytest.raises(TypeError, match="OrderOutcome"):
-            record.finalize(
-                ("o1",),
-                ("FILLED",),
-            )
-
-    def test_group_note_must_be_a_string_or_none(self):
-        record = self._record()
-        with pytest.raises(TypeError, match="group_note"):
-            record.finalize(
-                ("o1",),
-                (OrderOutcome.FILLED,),
-                7,
-            )
+        with pytest.raises(ValueError, match="blocked group"):
+            record.finalize(ExecutionOutcome.BLOCKED, {"a1": {}})
 
     def test_failed_validation_leaves_the_record_unfinalized(self):
         record = self._record()
-        with pytest.raises(ValueError, match="at least one order_id"):
-            record.finalize((), ())
+        with pytest.raises(ValueError, match="key every action_id"):
+            record.finalize(ExecutionOutcome.FILLED, {})
         # The sentinel is set only on success, so a later valid call works.
-        record.finalize(("o1",), (OrderOutcome.FILLED,))
-        assert record.order_ids == ("o1",)
-        assert record.order_outcomes == (OrderOutcome.FILLED,)
+        record.finalize(ExecutionOutcome.FILLED, {"a1": {}})
+        assert record.outcome is ExecutionOutcome.FILLED
+        assert record.per_action_fill_status == {"a1": {}}
 
-    def test_finalize_records_facts_and_allows_blocked_outcome(self):
-        record = self._record()
-        record.finalize(
-            ("o1",),
-            (OrderOutcome.BLOCKED,),
-            "modelled flat after partial fill",
-        )
-        assert record.order_ids == ("o1",)
-        assert record.order_outcomes == (OrderOutcome.BLOCKED,)
-        assert record.group_note == "modelled flat after partial fill"
+    def test_finalize_records_facts_for_each_outcome(self):
+        filled = self._record()
+        filled.finalize(ExecutionOutcome.FILLED, {"a1": {"T1": {"S1": ()}}})
+        assert filled.outcome is ExecutionOutcome.FILLED
+        assert filled.per_action_fill_status == {"a1": {"T1": {"S1": ()}}}
+
+        blocked = self._record()
+        blocked.finalize(ExecutionOutcome.BLOCKED, {})
+        assert blocked.outcome is ExecutionOutcome.BLOCKED
+        assert blocked.per_action_fill_status == {}
 
 
 class TestActionGroupLogAppend:
@@ -443,10 +477,19 @@ class TestActionGroupLogAppend:
         assert len(record.action_group.action_group_id) == 32
         int(record.action_group.action_group_id, 16)
         assert record.action_group.emission_date == "2024-01-02"
-        assert record.order_ids == ()
-        assert record.order_outcomes == ()
-        assert record.group_note is None
+        assert record.outcome is None
+        assert record.per_action_fill_status == {}
         assert len(record.action_ids) == 1
+
+    def test_append_refuses_a_preset_action_id(self):
+        log = ActionGroupLog()
+        group = _group(
+            (_action(type=ActionType.UNWIND, action_id="a1"),)
+        )
+        with pytest.raises(
+            ValueError, match="action_id is assigned by the log"
+        ):
+            log.append(group, "2024-01-02")
 
     def test_append_many_preserves_order(self):
         log = ActionGroupLog()
@@ -493,7 +536,9 @@ class TestActionGroupLogAppend:
             ActionGroupLog().append(_unwind_group(), "")
 
 
-class TestActionGroupLogIndices:
+class TestActionGroupLogLookups:
+    """One id index and two scope scans: the log keeps no scope index."""
+
     def _log(self):
         log = ActionGroupLog()
         log.append(_unwind_group(), "2024-01-02")
@@ -511,12 +556,13 @@ class TestActionGroupLogIndices:
         assert log.by_structure("S1")[0].action_group.emission_date == "2024-01-02"
         assert log.by_structure("S9") == ()
 
-    def test_by_structure_indexes_addressing_actions_only(self):
+    def test_by_structure_ignores_a_creation_group_until_it_is_finalized(self):
         log = ActionGroupLog()
         log.append(
             _unwind_group(structure_id="S1", trade_id="T1"), "2024-01-02"
         )
-        # A creation group names no structure, so it indexes under none.
+        # A creation group names no structure, so an unfinalized one is
+        # reachable by action_group_id only.
         log.append(
             _group(
                 (_action(
@@ -529,7 +575,26 @@ class TestActionGroupLogIndices:
         assert len(log.by_structure("S1")) == 1
         assert log.by_structure("new") == ()
 
-    def test_by_trade_indexes_trade_level_actions(self):
+    def test_by_structure_finds_a_creating_group_by_what_it_committed(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _group(
+                (_action(
+                    type=ActionType.NEW,
+                    spec=TradeSpec(structures=(_structure(),)),
+                ),)
+            ),
+            "2024-01-02",
+        )
+        # No action names the structure; the fill map is the only way in.
+        record.finalize(
+            ExecutionOutcome.FILLED,
+            {record.action_ids[0]: {"T1": {"S1": ()}}},
+        )
+        assert log.by_structure("S1") == (record,)
+        assert log.by_structure("S2") == ()
+
+    def test_by_trade_finds_trade_level_actions(self):
         log = ActionGroupLog()
         log.append(
             _group(
@@ -541,9 +606,70 @@ class TestActionGroupLogIndices:
         assert len(log.by_trade("T1")) == 1
         assert log.by_trade("T9") == ()
 
-    def test_per_action_indexing_appears_once_per_bucket(self):
-        # A multi-action group referencing the same structure twice indexes
-        # the record once (the once-per-bucket clause).
+    def test_by_trade_on_an_unfinalized_record_uses_the_addressed_trade(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _unwind_group(structure_id="S1", trade_id="T1"), "2024-01-02"
+        )
+        assert log.by_trade("T1") == (record,)
+        assert log.by_trade("T9") == ()
+
+    def test_by_trade_finds_a_blocked_group_by_the_trades_it_addressed(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _group(
+                (
+                    _action(type=ActionType.UNWIND, trade_id="T1"),
+                    _action(type=ActionType.UNWIND, trade_id="T2"),
+                )
+            ),
+            "2024-01-02",
+        )
+        record.finalize(ExecutionOutcome.BLOCKED, {})
+        # A blocked group contributes no committed trade, yet its actions
+        # still addressed two.
+        assert record.per_action_fill_status == {}
+        assert log.by_trade("T1") == (record,)
+        assert log.by_trade("T2") == (record,)
+        assert log.by_trade("T3") == ()
+
+    def test_by_trade_finds_a_creating_group_by_the_trade_it_committed(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _group(
+                (_action(
+                    type=ActionType.NEW,
+                    spec=TradeSpec(structures=(_structure(),)),
+                ),)
+            ),
+            "2024-01-02",
+        )
+        # No action names the trade; the fill map is the only way in.
+        record.finalize(
+            ExecutionOutcome.FILLED,
+            {record.action_ids[0]: {"T1": {"S1": ()}}},
+        )
+        assert log.by_trade("T1") == (record,)
+
+    def test_by_trade_lists_a_record_reachable_by_both_paths_once(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _group(
+                (_action(type=ActionType.NEW, trade_id="T1",
+                          structure_id="S1", size=5),)
+            ),
+            "2024-01-02",
+        )
+        record.finalize(
+            ExecutionOutcome.FILLED,
+            {record.action_ids[0]: {"T1": {"S1": ()}}},
+        )
+        # The action addresses T1 and the fill map contains it too.
+        assert log.by_trade("T1") == (record,)
+
+    def test_by_structure_lists_a_multi_action_record_once(self):
+        # A multi-action group referencing the same structure twice answers
+        # with the record once (the once-per-record clause).
         log = ActionGroupLog()
         record = log.append(
             _group(
@@ -557,7 +683,7 @@ class TestActionGroupLogIndices:
             "2024-01-02",
         )
         assert log.by_structure("S1") == (record,)
-        # A group naming two different structures indexes under both.
+        # A group naming two different structures answers under both.
         log.append(
             _group(
                 (
@@ -583,18 +709,15 @@ class TestActionGroupLogIndices:
     def test_records_are_live_references(self):
         log = self._log()
         record = log.records[-1]
-        record.finalize(("o1",), (OrderOutcome.FILLED,))
+        record.finalize(ExecutionOutcome.FILLED, {record.action_ids[0]: {}})
 
         assert (
             log.record_for(record.action_group.action_group_id) is record
         )
         assert log.records[-1] is record
-        assert (
-            log.record_for(
-                record.action_group.action_group_id
-            ).order_ids
-            == ("o1",)
-        )
+        assert log.record_for(
+            record.action_group.action_group_id
+        ).outcome is ExecutionOutcome.FILLED
 
     def test_records_are_append_only(self):
         log = self._log()
@@ -606,13 +729,13 @@ class TestActionGroupLogIndices:
 class TestAggregationContext:
     def test_holds_the_loop_day_and_its_services(self):
         log = ActionGroupLog()
-        books = PositionBooks()
-        execution_log = ExecutionLog()
+        book = PositionBook()
+        execution_log = ExecutionGroupLog()
         ctx = AggregationContext(
             date="2024-01-02",
             action_group_log=log,
             execution_log=execution_log,
-            position_books=books,
+            position_book=book,
             calendar=None,
             config=None,
         )
@@ -625,7 +748,7 @@ class TestAggregationContext:
             date="2024-01-02",
             action_group_log=ActionGroupLog(),
             execution_log=None,
-            position_books=PositionBooks(),
+            position_book=PositionBook(),
             calendar=None,
             config=None,
         )
@@ -633,74 +756,92 @@ class TestAggregationContext:
             ctx.date = "2024-01-03"
 
 
-class TestPositionBooks:
-    def test_full_returns_the_book_identity(self):
-        state = _snapshot()
-        books = PositionBooks(state, ())
-        assert books.full() is books.full()
-        assert books.full().portfolio_state is state
-
+class TestPositionBook:
     def test_empty_book(self):
-        book = PositionBooks().full()
+        book = PositionBook()
         assert book.trades == ()
-        assert book.find_holding("SPY") is None
-        assert book.is_in_position("SPY") is False
-        assert book.trade_history == ()
+        assert book.holdings("SPY") == ()
 
-    def test_find_holding_reports_address_and_leg(self):
-        book = PositionBooks(_snapshot(), ()).full()
-        holding = book.find_holding("SPY")
+    def test_holdings_report_address_and_leg(self):
+        book = _snapshot()
+        holding = book.holdings("SPY")[0]
         assert isinstance(holding, Holding)
         assert (holding.trade_id, holding.structure_id) == ("T1", "S1")
         assert holding.leg.size == 100.0
-        assert book.is_in_position("SPY") is True
-        assert book.find_holding("QQQ") is None
+        assert book.holdings("QQQ") == ()
 
-    def test_find_holding_uses_snapshot_order(self):
+    def test_holdings_use_snapshot_order(self):
         first = _snapshot(trade_id="T1", structure_id="S1", ticker="SPY")
         second = _snapshot(trade_id="T2", structure_id="S2", ticker="SPY")
-        state = PortfolioState(
+        book = PositionBook(
             date="2024-01-05", trades=first.trades + second.trades
         )
-        book = PositionBooks(state, ()).full()
-        assert book.find_holding("SPY").trade_id == "T1"
+        assert [h.trade_id for h in book.holdings("SPY")] == ["T1", "T2"]
 
-    def test_structure_to_trade(self):
-        book = PositionBooks(_snapshot(), ()).full()
-        assert book.structure_to_trade() == {"S1": "T1"}
-        assert book.trade_id_for_structure("S1") == "T1"
+    def test_holdings_returns_both_legs_of_one_ticker(self):
+        """A ticker is not a key: one structure can hold it twice."""
+        first = _snapshot_leg("SPY", 100.0)
+        second = LegSnapshot(
+            ticker="SPY",
+            asset_class="equity",
+            size=-40.0,
+            entry_price=100.0,
+            current_price=105.0,
+            leg_id="L2",
+        )
+        structure = StructureSnapshot(legs=(first, second), structure_id="S1")
+        trade = TradeSnapshot(trade_id="T1", structures=(structure,))
+        book = PositionBook(date="2024-01-05", trades=(trade,))
 
-    def test_one_structure_in_two_active_trades_is_ambiguous(self):
+        held = book.holdings("SPY")
+
+        assert [holding.leg.leg_id for holding in held] == ["L1", "L2"]
+        assert [holding.structure_id for holding in held] == ["S1", "S1"]
+
+    def test_resolve_structure_returns_the_owner_and_the_book_snapshot(self):
+        book = _snapshot()
+        owner, structure = book.resolve_structure("S1")
+        assert owner == "T1"
+        assert structure is book.trades[0].structures[0]
+
+    def test_resolve_structure_returns_none_for_an_absent_id(self):
+        book = _snapshot()
+        assert book.resolve_structure("S9") is None
+
+    def test_repeated_structure_id_inside_one_trade_keeps_the_first(self):
+        first = StructureSnapshot(
+            legs=(_snapshot_leg("SPY"),), structure_id="S1"
+        )
+        second = StructureSnapshot(
+            legs=(_snapshot_leg("QQQ"),), structure_id="S1"
+        )
+        trade = TradeSnapshot(trade_id="T1", structures=(first, second))
+        book = PositionBook(date="2024-01-05", trades=(trade,))
+        assert book.resolve_structure("S1") == ("T1", first)
+
+    def test_duplicate_structure_id_across_two_trades_returns_the_first(self):
+        """First-wins, silently: the book is a read model, not a validator."""
         first = _snapshot(trade_id="T1", structure_id="S1")
         second = _snapshot(trade_id="T2", structure_id="S1")
-        state = PortfolioState(
+        book = PositionBook(
             date="2024-01-05", trades=first.trades + second.trades
         )
-        book = PositionBooks(state, ()).full()
-        with pytest.raises(ValueError, match="do not map to exactly one"):
-            book.trade_id_for_structure("S1")
 
-    def test_unknown_structure_fails_loud(self):
-        book = PositionBooks(_snapshot(), ()).full()
-        with pytest.raises(ValueError, match="no active trade holds structure"):
-            book.trade_id_for_structure("S9")
+        resolved = book.resolve_structure("S1")
 
-    def test_trade_history_records_are_wrapped(self):
-        record = TradeRecord(
-            trade_id="T1",
-            entry_date="2024-01-02",
-            exit_date=None,
-            tags=("a",),
-            is_open=True,
-        )
-        book = PositionBooks(None, (record,)).full()
-        assert book.trade_history == (record,)
+        assert resolved == ("T1", first.trades[0].structures[0])
+
+    def test_has_no_trade_history_attribute(self):
+        book = PositionBook()
+        with pytest.raises(AttributeError):
+            book.trade_history
 
     def test_book_is_frozen(self):
-        book = PositionBooks().full()
+        book = PositionBook()
         with pytest.raises(dataclasses.FrozenInstanceError):
-            book.portfolio_state = None
+            book.date = "2024-01-05"
 
     def test_position_book_is_constructible_directly(self):
         book = PositionBook()
-        assert book.portfolio_state is None
+        assert book.date is None
+        assert book.trades == ()

@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import pytest
 from backtester.data.csv_backend import CsvBackend
+from backtester.identifiers import ClassTicker
 
 
 @pytest.fixture
@@ -16,51 +17,62 @@ def test_backend():
 
 
 class TestCsvBackend:
-    def test_get_value_returns_close(self, backend):
-        val = backend.get_value("eod_prices", "2024-01-02", "SPY")
-        assert isinstance(val, float)
-        assert val > 0
+    """``get_raw_series`` is a dumb storage read: no calendar filtering."""
 
-    def test_get_value_date_not_found_returns_none(self, backend):
-        val = backend.get_value("eod_prices", "1980-01-01", "SPY")
-        assert val is None
-
-    def test_get_value_ticker_not_found(self, backend):
-        val = backend.get_value("eod_prices", "2024-01-02", "NONEXISTENT")
-        assert val is None
-
-    def test_get_value_unknown_dataset_returns_none(self, backend):
-        val = backend.get_value("unknown_dataset", "2024-01-02", "SPY")
-        assert val is None
-
-    def test_get_value_ticker_none_returns_none(self, backend):
-        val = backend.get_value("eod_prices", "2024-01-02", None)
-        assert val is None
-
-    def test_get_series_returns_series(self, backend):
-        series = backend.get_series("eod_prices", "2024-01-02", "2024-01-10", "SPY")
+    def test_get_raw_series_returns_series(self, backend):
+        series = backend.get_raw_series("eod_prices", "SPY")
         assert isinstance(series, pd.Series)
         assert len(series) > 0
-        assert series.index[0] == "2024-01-02"
+        assert "2024-01-02" in series.index
 
-    def test_get_series_unknown_dataset_returns_empty(self, backend):
-        series = backend.get_series("unknown", "2024-01-02", "2024-01-10", "SPY")
-        assert isinstance(series, pd.Series)
-        assert len(series) == 0
+    def test_get_raw_series_unknown_dataset_returns_none(self, backend):
+        assert backend.get_raw_series("unknown_dataset", "SPY") is None
 
-    def test_get_series_ticker_none_returns_empty(self, backend):
-        series = backend.get_series("eod_prices", "2024-01-02", "2024-01-10", None)
-        assert isinstance(series, pd.Series)
-        assert len(series) == 0
+    def test_get_raw_series_ticker_none_returns_none(self, backend):
+        assert backend.get_raw_series("eod_prices", None) is None
+
+    def test_get_raw_series_unmapped_ticker_returns_none(self, backend):
+        # The raw backend does not read series_meta: a fileless ticker degrades.
+        assert backend.get_raw_series("eod_prices", "NONEXISTENT") is None
+
+    def test_get_raw_series_includes_every_stored_row(self, backend):
+        # No calendar masking: raw rows are returned verbatim.
+        series = backend.get_raw_series("eod_prices", "SPY")
+        assert series.index.is_monotonic_increasing
+        assert series.loc["2024-01-02"] > 0
+
+    def test_get_raw_series_returns_a_holiday_row_verbatim(self, tmp_path):
+        (tmp_path / "holidays").mkdir()
+        (tmp_path / "holidays" / "US.csv").write_text("date\n2024-01-04\n")
+        (tmp_path / "series_meta.csv").write_text("ticker,calendar\nTEST,US\n")
+        (tmp_path / "TEST_eod.csv").write_text(
+            "date,close\n2024-01-03,101.0\n2024-01-04,102.0\n"
+        )
+        raw = CsvBackend(base_dir=str(tmp_path)).get_raw_series(
+            "eod_prices", "TEST"
+        )
+        assert raw.loc["2024-01-04"] == 102.0
 
     def test_csv_caching(self, backend):
-        val1 = backend.get_value("eod_prices", "2024-06-15", "SPY")
-        val2 = backend.get_value("eod_prices", "2024-06-15", "SPY")
-        assert val1 == val2
+        series1 = backend.get_raw_series("eod_prices", "SPY")
+        series2 = backend.get_raw_series("eod_prices", "SPY")
+        assert series1 is series2
 
     def test_known_spy_price(self, test_backend):
-        val = test_backend.get_value("eod_prices", "1993-01-29", "SPY")
-        assert val == pytest.approx(24.113256454467773)
+        series = test_backend.get_raw_series("eod_prices", "SPY")
+        assert series.loc["1993-01-29"] == pytest.approx(24.113256454467773)
+
+    def test_empty_raw_returns_none(self, tmp_path):
+        (tmp_path / "E_eod.csv").write_text("date,close\n")
+        assert CsvBackend(base_dir=str(tmp_path)).get_raw_series(
+            "eod_prices", "E"
+        ) is None
+
+    def test_zero_byte_csv_degrades(self, tmp_path):
+        (tmp_path / "Z_eod.csv").write_text("")
+        assert CsvBackend(base_dir=str(tmp_path)).get_raw_series(
+            "eod_prices", "Z"
+        ) is None
 
 
 class TestCsvBackendHolidays:
@@ -137,16 +149,17 @@ class TestCsvBackendHolidays:
         return independent, correct results for the same key.
         """
         (tmp_path / "US_eod.csv").write_text("date,close\n2024-01-02,100.0\n")
+        (tmp_path / "series_meta.csv").write_text("ticker,calendar\nUS,US\n")
         holidays_dir = tmp_path / "holidays"
         holidays_dir.mkdir()
         (holidays_dir / "US.csv").write_text("date\n2024-07-04\n")
         backend = CsvBackend(base_dir=str(tmp_path))
 
-        assert backend.get_value("eod_prices", "2024-01-02", "US") == 100.0
+        assert backend.get_raw_series("eod_prices", "US").loc["2024-01-02"] == 100.0
         assert backend.get_holiday_dates("US") == frozenset({"2024-07-04"})
 
         # Order-independence: neither lookup evicts or corrupts the other.
-        assert backend.get_value("eod_prices", "2024-01-02", "US") == 100.0
+        assert backend.get_raw_series("eod_prices", "US").loc["2024-01-02"] == 100.0
         assert backend.get_holiday_dates("US") == frozenset({"2024-07-04"})
 
     def test_null_date_cell_raises_value_error(self, tmp_path):
@@ -163,3 +176,75 @@ class TestCsvBackendHolidays:
         message = str(excinfo.value)
         assert "NULL.csv" in message
         assert "empty date cell" in message
+
+
+class TestReferenceData:
+    """``get_series_calendar`` / ``get_instrument_metadata`` (reference data).
+
+    Fixtures live in ``tests/test_data/``: ``instruments.csv`` holds SPY;
+    ``series_meta.csv`` holds SPY and VIX -- VIX is a *data-only* series with a
+    calendar but no instrument row.
+    """
+
+    def test_series_calendar_is_loaded(self, test_backend):
+        assert test_backend.get_series_calendar("SPY") == "US"
+
+    def test_instrument_metadata_shape_and_no_ticker_key(self, test_backend):
+        meta = test_backend.get_instrument_metadata(ClassTicker("SPY"))
+        assert meta == {
+            "underlying": "SPY",
+            "asset_class": "equity",
+            "instrument": "spot",
+            "currency": "USD",
+            "multiplier": 1.0,
+            "tradable_calendar": "US",
+        }
+        assert "ticker" not in meta
+
+    def test_reference_rows_are_cached(self, test_backend):
+        assert test_backend.get_instrument_metadata(ClassTicker("SPY")) == (
+            test_backend.get_instrument_metadata(ClassTicker("SPY"))
+        )
+
+    def test_missing_instrument_row_raises(self, test_backend):
+        with pytest.raises(FileNotFoundError) as excinfo:
+            test_backend.get_instrument_metadata(ClassTicker("VIX"))
+        assert "VIX" in str(excinfo.value)
+        assert "instruments.csv" in str(excinfo.value)
+
+    def test_data_only_series_has_a_calendar_but_no_instrument(
+        self, test_backend
+    ):
+        assert test_backend.get_series_calendar("VIX") == "US"
+        with pytest.raises(FileNotFoundError):
+            test_backend.get_instrument_metadata(ClassTicker("VIX"))
+
+    def test_missing_series_row_raises(self, test_backend):
+        with pytest.raises(FileNotFoundError) as excinfo:
+            test_backend.get_series_calendar("NOPE")
+        assert "NOPE" in str(excinfo.value)
+        assert "series_meta.csv" in str(excinfo.value)
+
+    def test_missing_reference_files_raise(self, tmp_path):
+        backend = CsvBackend(base_dir=str(tmp_path))
+        with pytest.raises(FileNotFoundError, match="instruments.csv"):
+            backend.get_instrument_metadata(ClassTicker("SPY"))
+        with pytest.raises(FileNotFoundError, match="series_meta.csv"):
+            backend.get_series_calendar("SPY")
+
+    def test_duplicate_ticker_fails_loud(self, tmp_path):
+        (tmp_path / "instruments.csv").write_text(
+            "class_ticker,underlying,asset_class,instrument,currency,"
+            "multiplier,tradable_calendar\n"
+            "SPY,SPY,equity,spot,USD,1.0,US\n"
+            "SPY,SPX,equity,spot,USD,1.0,US\n"
+        )
+        backend = CsvBackend(base_dir=str(tmp_path))
+        with pytest.raises(ValueError, match="repeats class_ticker"):
+            backend.get_instrument_metadata(ClassTicker("SPY"))
+
+    def test_missing_required_column_fails_loud(self, tmp_path):
+        (tmp_path / "series_meta.csv").write_text("ticker\nSPY\n")
+        backend = CsvBackend(base_dir=str(tmp_path))
+        with pytest.raises(ValueError, match="calendar"):
+            backend.get_series_calendar("SPY")

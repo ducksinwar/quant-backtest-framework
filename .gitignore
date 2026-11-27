@@ -179,6 +179,9 @@ market_data/*.csv
 !market_data/QQQ_eod.csv
 !market_data/2800.HK_eod.csv
 !market_data/SXRT.DE_eod.csv
+!market_data/instruments.csv
+!market_data/series_meta.csv
+!market_data/holidays/WEEKDAY.csv
 *.egg-info
 nul
 results/

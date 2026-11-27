@@ -17,7 +17,7 @@ class BaseReport(ABC):
         self,
         summary: Summary,
         trades: list,
-        leg_data: list[dict],
+        structure_data: list[dict],
         report_config: dict,
         output_name: str,
         fx_series: dict | None,
