@@ -650,7 +650,7 @@ into orders is **action group synthesis**, recorded in the `ActionGroupLog`.
   append-only behaviour is a convention, not a structural guarantee, so **a
   signal can now call `log.append()`**.  That trade-off is deliberate in a
   one-signal layer; a read-only view returns only with a real multi-strategy
-  need (recorded in the worklog).
+  need (recorded in the internal worklog).
 
 - **One projection and one log.**  Each loop day builds one read-only view of
   the book: the **live tree** (`PositionBook` → `TradeSnapshot` →
@@ -774,8 +774,8 @@ wrong position.
 `ActionGroup` today.  Replacement is a *scaling* concern: the scaling rule
 supersedes a signal's action with derived actions and will register the
 predecessor→derived link when it lands.  Until then the field would be
-write-only surface with no reader, so it is deliberately absent; the deferred
-readd is registered in `docs/phase2_plan.md` together with the scaling rule.
+write-only surface with no reader, so it is deliberately absent; the readd is
+deferred together with the scaling rule.
 Synthesis attribution is carried by `provenance` alone (`roll_rule` is a
 conscious reserved constant; `netting_rule` is deliberately **not** a
 provenance — netting is not an action-group source).
