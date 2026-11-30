@@ -297,7 +297,7 @@ class TestSnapshotLifecycleAndTagBags:
         )
         trade = Trade(trade_id="T1", tags=["trade_a"])
         trade.add_structure(structure, "2024-01-05")
-        bt.active_trades = [trade]
+        bt._active_trades = [trade]
 
         snap = bt._build_position_book("2024-01-05").trades[0]
         assert snap.entry_date == "2024-01-05"
@@ -331,7 +331,7 @@ class TestSnapshotLifecycleAndTagBags:
         ]
         assert [leg.current_size for leg in closed.legs] == [0.0]
 
-        bt.active_trades = [trade]
+        bt._active_trades = [trade]
 
         live_only = bt._build_position_book("2024-01-04").trades[0]
         assert [s.structure_id for s in live_only.structures] == ["S_LIVE"]
@@ -343,7 +343,7 @@ class TestSnapshotLifecycleAndTagBags:
         )
         trade = Trade(trade_id="T1")
         trade.add_structure(structure, "2024-01-05")
-        bt.active_trades = [trade]
+        bt._active_trades = [trade]
 
         snap = bt._build_position_book("2024-01-05").trades[0]
         assert snap.structures[0].legs[0].tags == ("dup", "dup")
@@ -351,7 +351,7 @@ class TestSnapshotLifecycleAndTagBags:
     def test_missing_entry_date_is_none_never_empty_string(self):
         bt = _bare_engine()
         trade = Trade(trade_id="T1")  # no structure yet: entry_date is None
-        bt.active_trades = [trade]
+        bt._active_trades = [trade]
 
         snap = bt._build_position_book("2024-01-05").trades[0]
         assert snap.entry_date is None
@@ -2607,7 +2607,7 @@ class TestTupleKeyedDispatch:
         structure = StrategyStructure(structure_id="s1", legs=[leg])
         trade = Trade(trade_id="t1")
         trade.add_structure(structure, "2024-01-02")
-        bt.active_trades = [trade]
+        bt._active_trades = [trade]
         return bt, pricer
 
     def test_pnl_uses_the_tuple_key(self):
@@ -3431,3 +3431,17 @@ class TestSynthesisStage:
             RuntimeError, match="one order group per record"
         ):
             bt.run()
+
+
+class TestBacktesterStateIsReadOnly:
+    def test_state_reads_but_does_not_assign_from_outside(self):
+        """The engine owns its book.
+
+        The positive read keeps this honest: the guard is a missing setter on a
+        published name, not a renamed attribute a caller can no longer find.
+        """
+        bt = _bare_engine()
+        assert bt.action_group_log is not None
+        assert bt.active_trades == []
+        with pytest.raises(AttributeError):
+            bt.active_trades = []

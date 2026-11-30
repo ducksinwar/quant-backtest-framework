@@ -1,3 +1,5 @@
+from types import MappingProxyType
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,6 +12,7 @@ from backtester.execution import (
 from backtester.execution_log import ExecutionGroupLog
 from backtester.identifiers import ClassTicker, Ticker
 from backtester.instruments import Contract, LegState
+from backtester.metrics_registry import METRIC_CALCULATORS
 from backtester.order_mapping import OrderMapping
 from backtester.orders import (
     Order,
@@ -327,6 +330,35 @@ class TestSummaryMetrics:
         assert "sharpe_gross" in df.columns
         assert "sharpe_net" not in df.columns
 
+    def test_metric_calculators_do_not_mutate_the_context(self):
+        """No calculator writes what another reads.
+
+        ``max_drawdown`` used to stash ``context["mdd"]`` and the two derived
+        calculators read it back.  A read-only mapping makes any such write a
+        ``TypeError``, which is the invariant this refactor establishes.  The
+        old code recomputed ``mdd`` whenever it was absent, so its *values*
+        were already order-independent -- what was shared was the state, not
+        the result.
+
+        The proxy is shallow: it blocks *key* writes, and a calculator could
+        still mutate a Series in place.  That is the shape the refactor
+        removed -- state shared through the context -- so the proxy covers the
+        regression it is here to catch.
+        """
+        daily = pd.Series([10.0, -5.0, 20.0, -10.0, 5.0])
+        context = MappingProxyType(
+            {"daily": daily, "cumulative": daily.cumsum(), "totals": {}}
+        )
+
+        class _Capital:
+            capital = 1000.0
+
+        # Every calculator, not just the drawdown family: a new one that
+        # writes to ``context`` must fail here rather than slip through an
+        # allow-list.  ``hit_ratio`` reads the empty ``totals`` and returns 0.0.
+        for name, calc in METRIC_CALCULATORS.items():
+            calc.compute(_Capital(), "gross", context, 252)
+
 
 class TestSummaryHitRatio:
     def test_hit_ratio_default_yearly(self):
@@ -371,6 +403,29 @@ class TestSummaryPeriodicMetrics:
         assert "total" in df.index
         assert "return_gross" in df.columns
         assert "return_net" in df.columns
+
+    def test_periodic_metrics_rejects_an_excluded_metric(self):
+        """A config naming ``hit_ratio`` must raise, not produce a report
+        silently missing the column it asked for."""
+        trade, leg = _make_trade(
+            "t1", "2024-01-02", None,
+            "leg_001", [10.0, -5.0, 20.0, -10.0, 5.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        trading_days = [
+            "2024-01-02", "2024-01-03", "2024-01-04",
+            "2024-01-05", "2024-01-06", "2024-01-07",
+        ]
+
+        # Both the labelled and the unlabelled form name the same metric.
+        for include in (["hit_ratio_gross"], ["hit_ratio"]):
+            summary = Summary(
+                {"reports": {"periodic_metrics": {"include": include}}}
+            )
+            with pytest.raises(ValueError, match="hit_ratio"):
+                _generate(
+                    summary, [trade], cost_model, trading_days=trading_days,
+                )
 
 
 class TestSummaryDrawdownTable:
@@ -433,6 +488,12 @@ class TestSummaryNoOutputReturnsDict:
 
 
 class TestSummaryRegistryExtensibility:
+    def test_every_registered_report_is_reachable_from_the_package(self):
+        import backtester.reports as reports_pkg
+        from backtester.reports._registry import REPORTS
+        for cls in REPORTS.values():
+            assert getattr(reports_pkg, cls.__name__) is cls
+
     def test_registry_extensibility(self):
         from backtester.metrics_registry import BaseMetricCalculator, METRIC_CALCULATORS
         from backtester.reports import REPORTS, BaseReport
@@ -449,7 +510,7 @@ class TestSummaryRegistryExtensibility:
             METRIC_CALCULATORS["dummy_metric"] = DummyMetricCalculator()
 
             class DummyReport(BaseReport):
-                def build(self, summary, trades, structure_data, report_config,
+                def build(self, summary, trades, dataset, report_config,
                           output_name, fx_series):
                     return {output_name: pd.DataFrame([{"dummy": 42}])}
 
@@ -556,9 +617,9 @@ class TestSummaryReportDispatch:
         class LocalCurrencyReport(BaseReport):
             requires_local_currency = True
 
-            def build(self, summary, trades, structure_data, report_config,
+            def build(self, summary, trades, dataset, report_config,
                       output_name, fx_series):
-                captured["structure_data"] = structure_data
+                captured["structure_data"] = dataset.local
                 captured["fx_series"] = fx_series
                 return {output_name: pd.DataFrame([{"dummy": 42}])}
 

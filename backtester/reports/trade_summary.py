@@ -6,28 +6,29 @@ from backtester.reports._base import BaseReport
 
 
 class TradeSummaryReport(BaseReport):
-    def build(self, summary, trades, structure_data, report_config, output_name,
+    def build(self, summary, trades, dataset, report_config, output_name,
               fx_series):
-        cfg = summary._normalize_config(report_config)
+        rows = dataset.base
+        cfg = summary.normalize_config(report_config)
         include = cfg.get("include")
 
-        totals = summary.get_trade_totals(structure_data)
+        totals = summary.get_trade_totals(rows)
 
-        rows = []
+        trade_rows = []
         for trade in trades:
             tt = totals.get(trade.trade_id, {"gross": 0.0, "cost": 0.0, "net": 0.0})
             gross_total = tt["gross"]
             cost_total = tt["cost"]
             net_total = tt["net"]
 
-            trade_structures = [d for d in structure_data if d["trade_id"] == trade.trade_id]
+            trade_structures = [d for d in rows if d["trade_id"] == trade.trade_id]
 
             row = {}
             row["trade_id"] = trade.trade_id
             row["entry_date"] = trade.entry_date
             row["exit_date"] = trade.exit_date
             if include is None or "holding_days" in include:
-                td = summary._trading_days
+                td = summary.trading_days
                 if td and trade.entry_date and trade.entry_date in td:
                     end = (
                         trade.exit_date
@@ -56,8 +57,8 @@ class TradeSummaryReport(BaseReport):
                     row["cost_pct"] = cost_total / summary.capital * 100
                 if include is None or "net_pnl_pct" in include:
                     row["net_pnl_pct"] = net_total / summary.capital * 100
-            rows.append(row)
+            trade_rows.append(row)
 
-        if rows:
-            return {output_name: pd.DataFrame(rows)}
+        if trade_rows:
+            return {output_name: pd.DataFrame(trade_rows)}
         return {}

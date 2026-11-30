@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import pandas as pd
 
-from backtester.metrics_registry import METRIC_CALCULATORS, _compute_metrics_row
+from backtester.metrics_registry import (
+    METRIC_CALCULATORS,
+    compute_metrics_row,
+    split_metric_label,
+)
 from backtester.reports._base import BaseReport
 
 
 class MetricsReport(BaseReport):
-    def build(self, summary, trades, structure_data, report_config, output_name,
+    def build(self, summary, trades, dataset, report_config, output_name,
               fx_series):
-        cfg = summary._normalize_config(report_config)
+        rows = dataset.base
+        cfg = summary.normalize_config(report_config)
         include = cfg.get("include")
         annualization = cfg.get("annualization", 252)
         if isinstance(annualization, bool):
@@ -23,20 +28,19 @@ class MetricsReport(BaseReport):
             if want_all:
                 label_include = None
             else:
+                wanted = [split_metric_label(item) for item in (include or [])]
                 label_include = {
-                    item.rsplit("_", 1)[0]
-                    for item in (include or [])
-                    if item.endswith(f"_{label}")
-                    and item.rsplit("_", 1)[0] in METRIC_CALCULATORS
+                    base_name for base_name, item_label in wanted
+                    if item_label == label and base_name in METRIC_CALCULATORS
                 }
                 if not label_include:
                     continue
 
-            daily = summary.get_daily_series(structure_data, label)
-            cumulative = summary.get_cumulative_series(structure_data, label)
-            totals = summary.get_trade_totals(structure_data)
+            daily = summary.get_daily_series(rows, label)
+            cumulative = summary.get_cumulative_series(rows, label)
+            totals = summary.get_trade_totals(rows)
 
-            row = _compute_metrics_row(
+            row = compute_metrics_row(
                 daily,
                 cumulative,
                 totals,

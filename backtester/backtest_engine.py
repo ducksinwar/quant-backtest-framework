@@ -1,7 +1,7 @@
 import datetime
 import math
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Tuple
 
 from backtester.actions import (
@@ -42,6 +42,25 @@ def _tag_tuple(value) -> tuple[str, ...]:
     ``LegSnapshot.tags`` disagree with ``LegState.tags``.
     """
     return tuple(value or ())
+
+
+def _append_day(
+    store: dict[str, list[float]], today: dict[str, float], prior_len: int
+) -> None:
+    """Append one day's values to a per-leg series store, keeping it aligned.
+
+    A key first seen today is padded with ``prior_len`` NaNs so every series in
+    the store stays index-aligned with ``daily_total_pnl``; a key the store
+    already holds but ``today`` omits gets a NaN, so an absent observation is a
+    hole in the series rather than a silent carry-forward of yesterday's value.
+    """
+    for key, value in today.items():
+        if key not in store:
+            store[key] = [float("nan")] * prior_len
+        store[key].append(value)
+    for key in store:
+        if key not in today:
+            store[key].append(float("nan"))
 
 
 @dataclass
@@ -106,37 +125,85 @@ class Backtester:
                     f"a Phase 2 feature (design_notes §3.12).  Leave it None "
                     f"until the decomposition path lands."
                 )
-        self._config = config
-        self.active_trades: list[Trade] = []
-        self.trade_history: list[Trade] = []
-        self.trading_days: list[str] = []
+        # Shallow copy on purpose: the per-asset-class mapping is copied so a
+        # caller still holding its dict cannot reach into the engine, while the
+        # ``AssetClassConfig`` values stay shared.  It has to be ``_config``
+        # itself, not a side attribute: order conversion reads
+        # ``ctx.config.asset_class_configs`` and every ``ExecutionContext`` is
+        # built from it.
+        self._config = replace(
+            config, asset_class_configs=dict(config.asset_class_configs)
+        )
+        self._active_trades: list[Trade] = []
+        self._trade_history: list[Trade] = []
+        self._trading_days: list[str] = []
         #: Append-only action-group log for the most recent run (see
         #: ``backtester.action_group_log``); reset at the start of every run.
-        self.action_group_log = ActionGroupLog()
+        self._action_group_log = ActionGroupLog()
         #: Write-once execution-group log for the most recent run (see
         #: ``backtester.execution_log``); reset at the start of every run.
-        self.execution_log = ExecutionGroupLog()
-        #: Mutable conversion sidecar; frozen into ``order_mapping`` at run end.
-        self.order_mapping_builder = OrderMappingBuilder()
-        self.order_mapping = None
+        self._execution_log = ExecutionGroupLog()
+        #: Mutable conversion sidecar; frozen into ``_order_mapping`` at run end.
+        self._order_mapping_builder = OrderMappingBuilder()
+        self._order_mapping = None
+
+    # --- read-only surface ----------------------------------------------
+    # The run owns this state; outside callers read it.  Read-only properties
+    # keep the published names (``bt.active_trades``) true without offering a
+    # setter that could desynchronise the engine mid-run.
+
+    @property
+    def active_trades(self) -> list[Trade]:
+        """Trades open right now, in open order (live list, do not mutate)."""
+        return self._active_trades
+
+    @property
+    def trade_history(self) -> list[Trade]:
+        """Every trade the run opened, including closed ones."""
+        return self._trade_history
+
+    @property
+    def trading_days(self) -> list[str]:
+        """The calendar the most recent run simulated."""
+        return self._trading_days
+
+    @property
+    def action_group_log(self):
+        """The append-only action-group log of the most recent run."""
+        return self._action_group_log
+
+    @property
+    def execution_log(self):
+        """The write-once execution-group log of the most recent run."""
+        return self._execution_log
+
+    @property
+    def order_mapping_builder(self):
+        """The live conversion sidecar (frozen into ``order_mapping``)."""
+        return self._order_mapping_builder
+
+    @property
+    def order_mapping(self):
+        """The frozen conversion mapping, or ``None`` before the run ends."""
+        return self._order_mapping
 
     def run(self) -> BacktestResult:
         # Reset run-scoped state unconditionally — a prior run (or a prior
         # empty run that early-returned) must not leak into this one.
-        self.action_group_log = ActionGroupLog()
-        self.execution_log = ExecutionGroupLog()
-        self.order_mapping_builder = OrderMappingBuilder()
-        self.order_mapping = None
-        self.active_trades = []
-        self.trade_history = []
+        self._action_group_log = ActionGroupLog()
+        self._execution_log = ExecutionGroupLog()
+        self._order_mapping_builder = OrderMappingBuilder()
+        self._order_mapping = None
+        self._active_trades = []
+        self._trade_history = []
 
-        self.trading_days = self._config.calendar_provider.trading_days(
+        self._trading_days = self._config.calendar_provider.trading_days(
             self._config.simulation_calendar_codes,
             self._config.start_date,
             self._config.end_date,
         )
 
-        if not self.trading_days:
+        if not self._trading_days:
             return BacktestResult(
                 trade_history=(),
                 trading_days=(),
@@ -153,7 +220,7 @@ class Backtester:
             self._config.execution_backend or SimulatedExecution()
         )
 
-        for T in self.trading_days:
+        for T in self._trading_days:
             # 1. Mark to market T-1 -> T first: the signal below sees the
             #    T-1 position book, never today's prices.
             self._compute_pnl_for_date(T)
@@ -163,8 +230,8 @@ class Backtester:
             #    of the previous iteration.
             ctx = AggregationContext(
                 date=T,
-                action_group_log=self.action_group_log,
-                execution_log=self.execution_log,
+                action_group_log=self._action_group_log,
+                execution_log=self._execution_log,
                 position_book=position_book,
                 calendar=self._config.calendar_provider,
                 config=self._config,
@@ -173,7 +240,7 @@ class Backtester:
 
             action_groups = self._config.signal.generate_action_groups(
                 data_view,
-                self.action_group_log,
+                self._action_group_log,
                 position_book,
             )
 
@@ -181,13 +248,13 @@ class Backtester:
             # the context's date and asserts it is this loop day.
             emission_date = ctx.date
             assert emission_date == T, "emission_date must be the loop day"
-            records = self.action_group_log.append_many(
+            records = self._action_group_log.append_many(
                 action_groups, emission_date
             )
             records = synthesis.run(records, ctx)
 
             order_groups = build_order_groups(
-                records, ctx, self.order_mapping_builder
+                records, ctx, self._order_mapping_builder
             )
             if len(order_groups) != len(records):
                 raise RuntimeError(
@@ -205,19 +272,19 @@ class Backtester:
 
             position_book = self._build_position_book(T)
 
-        self.order_mapping = self.order_mapping_builder.freeze()
+        self._order_mapping = self._order_mapping_builder.freeze()
         return BacktestResult(
-            trade_history=tuple(self.trade_history),
-            trading_days=tuple(self.trading_days),
-            active_trades=tuple(self.active_trades),
-            last_processed_date=self.trading_days[-1],
-            execution_log=tuple(self.execution_log.records),
-            action_group_log=tuple(self.action_group_log.records),
-            order_mapping=self.order_mapping,
+            trade_history=tuple(self._trade_history),
+            trading_days=tuple(self._trading_days),
+            active_trades=tuple(self._active_trades),
+            last_processed_date=self._trading_days[-1],
+            execution_log=tuple(self._execution_log.records),
+            action_group_log=tuple(self._action_group_log.records),
+            order_mapping=self._order_mapping,
         )
 
     def _compute_pnl_for_date(self, date: str):
-        for trade in self.active_trades:
+        for trade in self._active_trades:
             for structure in trade.active_structures:
                 for leg_state in structure.legs:
                     asset_class = leg_state.contract.asset_class
@@ -247,21 +314,11 @@ class Backtester:
                         today = (
                             pricer.pricing_inputs(leg_state.contract, date) or {}
                         )
-                        for key, val in today.items():
-                            if key not in leg_state.pricing_inputs:
-                                prior_len = max(0, len(leg_state.daily_total_pnl) - 1)
-                                leg_state.pricing_inputs[key] = (
-                                    [float("nan")] * prior_len
-                                )
-                            leg_state.pricing_inputs[key].append(val)
-                        for key in leg_state.pricing_inputs:
-                            if key not in today:
-                                leg_state.pricing_inputs[key].append(
-                                    float("nan")
-                                )
+                        prior_len = max(0, len(leg_state.daily_total_pnl) - 1)
+                        _append_day(leg_state.pricing_inputs, today, prior_len)
 
     def _compute_risk_for_date(self, date: str):
-        for trade in self.active_trades:
+        for trade in self._active_trades:
             for structure in trade.active_structures:
                 for leg_state in structure.legs:
                     key = (
@@ -286,16 +343,12 @@ class Backtester:
                             leg_state.contract.multiplier
                             * leg_state.current_size
                         )
-                        for key, val in vd.items():
-                            if key not in leg_state.risk_measures:
-                                prior_len = max(0, len(leg_state.daily_total_pnl) - 1)
-                                leg_state.risk_measures[key] = (
-                                    [float("nan")] * prior_len
-                                )
-                            leg_state.risk_measures[key].append(val * scale)
-                        for key in leg_state.risk_measures:
-                            if key not in vd:
-                                leg_state.risk_measures[key].append(float("nan"))
+                        prior_len = max(0, len(leg_state.daily_total_pnl) - 1)
+                        _append_day(
+                            leg_state.risk_measures,
+                            {key: val * scale for key, val in vd.items()},
+                            prior_len,
+                        )
 
     # --- action-group pipeline -------------------------------------------
 
@@ -321,7 +374,7 @@ class Backtester:
         seen: set[str] = set()
         for order_group in order_groups:
             for order in order_group.orders:
-                structure_id = self.order_mapping_builder.structure_for_order(
+                structure_id = self._order_mapping_builder.structure_for_order(
                     order.order_id
                 )
                 if structure_id is None:
@@ -358,7 +411,7 @@ class Backtester:
             asset_class_configs=self._config.asset_class_configs,
         )
         execution_record = execution_backend.execute_group(order_group, ctx)
-        self.execution_log.append(execution_record)
+        self._execution_log.append(execution_record)
         per_action = self._per_action_fill_status(
             action_record, execution_record
         )
@@ -379,13 +432,13 @@ class Backtester:
             aid: {} for aid in action_record.action_ids
         }
         for order in execution_record.order_group.orders:
-            action_id = self.order_mapping_builder.action_for_order(
+            action_id = self._order_mapping_builder.action_for_order(
                 order.order_id
             )
-            trade_id = self.order_mapping_builder.trade_for_order(
+            trade_id = self._order_mapping_builder.trade_for_order(
                 order.order_id
             )
-            structure_id = self.order_mapping_builder.structure_for_order(
+            structure_id = self._order_mapping_builder.structure_for_order(
                 order.order_id
             )
             status[action_id].setdefault(trade_id, {})[structure_id] = (
@@ -400,11 +453,11 @@ class Backtester:
         ``action_id``, every order's ``trade_id`` and its ``structure_id``, so a
         missing entry is an invariant break, never a legitimate absence.
         """
-        action_id = self.order_mapping_builder.action_for_order(
+        action_id = self._order_mapping_builder.action_for_order(
             order.order_id
         )
-        trade_id = self.order_mapping_builder.trade_for_order(order.order_id)
-        structure_id = self.order_mapping_builder.structure_for_order(
+        trade_id = self._order_mapping_builder.trade_for_order(order.order_id)
+        structure_id = self._order_mapping_builder.structure_for_order(
             order.order_id
         )
         return action_record.per_action_fill_status[action_id][trade_id][
@@ -414,7 +467,7 @@ class Backtester:
     def _build_position_book(self, date: str) -> PositionBook:
         """The book at *date*: always built (nothing gates it now)."""
         trade_snapshots = []
-        for trade in self.active_trades:
+        for trade in self._active_trades:
             structure_snapshots = []
             for structure in trade.active_structures:
                 leg_snapshots = []
@@ -482,11 +535,11 @@ class Backtester:
         same group is alive; its exit_date must not stand. A trade legitimately
         exited in this commit has no active_structures and keeps its exit_date.
         """
-        for trade in self.active_trades:
+        for trade in self._active_trades:
             if trade.active_structures and trade.exit_date == date:
                 trade.exit_date = None
-        self.active_trades = [
-            trade for trade in self.active_trades if trade.active_structures
+        self._active_trades = [
+            trade for trade in self._active_trades if trade.active_structures
         ]
 
     def _commit_order_group(self, order_group, record, date: str):
@@ -506,7 +559,7 @@ class Backtester:
         )
         grouped: dict[str, list] = {}
         for order in order_group.orders:
-            action_id = self.order_mapping_builder.action_for_order(
+            action_id = self._order_mapping_builder.action_for_order(
                 order.order_id
             )
             grouped.setdefault(action_id, []).append(order)
@@ -523,7 +576,7 @@ class Backtester:
         self._settle_exits(date)
 
     def _commit_open(self, items, action, date, record):
-        trade_id = self.order_mapping_builder.trade_for_order(
+        trade_id = self._order_mapping_builder.trade_for_order(
             items[0].order_id
         )
         structures = [
@@ -536,8 +589,8 @@ class Backtester:
         trade = Trade(trade_id=trade_id, tags=self._trade_tags(action))
         for structure in structures:
             trade.add_structure(structure, date)
-        self.active_trades.append(trade)
-        self.trade_history.append(trade)
+        self._active_trades.append(trade)
+        self._trade_history.append(trade)
 
     def _commit_extend(self, items, action, date, record):
         trade = self._find_active_trade(action.trade_id)
@@ -561,8 +614,8 @@ class Backtester:
         or a fraction.  A structure left flat is removed from the trade.
         """
         for order in items:
-            trade_id = self.order_mapping_builder.trade_for_order(order.order_id)
-            structure_id = self.order_mapping_builder.structure_for_order(order.order_id)
+            trade_id = self._order_mapping_builder.trade_for_order(order.order_id)
+            structure_id = self._order_mapping_builder.structure_for_order(order.order_id)
             trade = self._find_active_trade(trade_id)
             if trade is None:
                 raise ValueError(
@@ -674,7 +727,7 @@ class Backtester:
                     leg_state.pricing_inputs.setdefault(key, []).append(value)
             leg_states.append(leg_state)
         return StrategyStructure(
-            structure_id=self.order_mapping_builder.structure_for_order(
+            structure_id=self._order_mapping_builder.structure_for_order(
                 order.order_id
             ),
             legs=leg_states,
@@ -684,7 +737,7 @@ class Backtester:
     # --- lookups --------------------------------------------------------
 
     def _find_active_trade(self, trade_id: str) -> Trade | None:
-        for trade in self.active_trades:
+        for trade in self._active_trades:
             if trade.trade_id == trade_id:
                 return trade
         return None

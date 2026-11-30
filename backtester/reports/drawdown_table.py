@@ -6,9 +6,10 @@ from backtester.reports._base import BaseReport
 
 
 class DrawdownTableReport(BaseReport):
-    def build(self, summary, trades, structure_data, report_config, output_name,
+    def build(self, summary, trades, dataset, report_config, output_name,
               fx_series):
-        cfg = summary._normalize_config(report_config)
+        rows = dataset.base
+        cfg = summary.normalize_config(report_config)
         top_n = cfg.get("top_n", 10)
         include = cfg.get("include")
         has_capital = summary.capital is not None and summary.capital > 0
@@ -16,7 +17,7 @@ class DrawdownTableReport(BaseReport):
         results = {}
 
         if include is None or "gross" in include:
-            gross_cum = summary.get_cumulative_series(structure_data, "gross")
+            gross_cum = summary.get_cumulative_series(rows, "gross")
             dd_df = self._compute_drawdown_table_from_cum(gross_cum, top_n)
             if dd_df is not None:
                 if has_capital:
@@ -25,7 +26,7 @@ class DrawdownTableReport(BaseReport):
                 results[f"{output_name}_gross"] = dd_df
 
         if include is None or "net" in include:
-            net_cum = summary.get_cumulative_series(structure_data, "net")
+            net_cum = summary.get_cumulative_series(rows, "net")
             dd_df = self._compute_drawdown_table_from_cum(net_cum, top_n)
             if dd_df is not None:
                 if has_capital:

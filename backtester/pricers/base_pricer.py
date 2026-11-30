@@ -1,22 +1,24 @@
 from abc import ABC, abstractmethod
 
+from backtester.actions import CONTRACT_SPEC_KEYS, LEG_DICT_INFRA_KEYS
 from backtester.identifiers import ClassTicker, Ticker
 from backtester.instruments import Contract
 
 
 class BasePricer(ABC):
-    _INFRA_KEYS = {
-        "class_ticker",
-        "ticker",
-        "size",
-        "multiplier",
-        "currency",
-        "asset_class",
-        "underlying",
-        "instrument",
-        "structure_id",
-        "leg_id",
-    }
+    #: Leg-dict keys that never become ``Contract.params``: the contract's own
+    #: named fields plus the engine's plumbing keys.  Derived from the actions
+    #: vocabulary instead of restated, so a key added to ``CONTRACT_SPEC_KEYS``
+    #: cannot silently start leaking into ``params``.
+    #:
+    #: ``tags`` is the one key the two vocabularies disagree on, deliberately:
+    #: ``ContractSpec.params`` reserves it (``actions.py``) while a leg dict may
+    #: carry it, so it is *not* infra here and would be copied into ``params``
+    #: if it ever reached ``_build_contract``.  It cannot today -- the converter
+    #: assembles the leg dict from ``ContractSpec.params``, which rejects it --
+    #: and subtracting it keeps the asymmetry stated rather than turning it
+    #: into an accident.
+    _INFRA_KEYS = frozenset(CONTRACT_SPEC_KEYS) | (LEG_DICT_INFRA_KEYS - {"tags"})
 
     def _build_contract(self, resolved: dict) -> Contract:
         """Wrap the two identifiers at the dict -> object boundary.
