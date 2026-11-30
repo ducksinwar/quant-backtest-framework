@@ -1,6 +1,6 @@
 import pandas as pd
 
-from backtester.actions import (
+from backtester.pipeline.actions import (
     Action,
     ActionGroup,
     ActionType,
@@ -11,7 +11,7 @@ from backtester.actions import (
     StructureSpec,
     TradeSpec,
 )
-from backtester.identifiers import ClassTicker, Ticker
+from backtester.market.identifiers import ClassTicker, Ticker
 from backtester.signals.base_signal import BaseSignal
 
 
@@ -26,7 +26,7 @@ class SMACrossoverSignal(BaseSignal):
 
     Entry sizing converts the target notional into **fractional** shares with
     ``notional / price``, where ``price`` is
-    :meth:`~backtester.data_view.DataView.reference_price` -- the T-1 reference
+    :meth:`~backtester.market.data_view.DataView.reference_price` -- the T-1 reference
     close (the most recent actual observation at or before the cutoff, from the
     masked series).  The observation date rides the new structure's
     ``reference_price_date`` via ``DataView.reference_price_date``.

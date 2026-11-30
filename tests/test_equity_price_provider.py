@@ -1,7 +1,5 @@
 import pytest
-from backtester.data.csv_backend import CsvBackend
-from backtester.data.data_feed import DataFeed
-from backtester.data.typed_providers.equity_price_provider import EquityPriceProvider
+from backtester import CsvBackend, DataFeed, EquityPriceProvider
 
 
 @pytest.fixture

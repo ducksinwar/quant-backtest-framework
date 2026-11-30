@@ -4,14 +4,15 @@ import dataclasses
 
 import pytest
 
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract
-from backtester.orders import (
+from backtester import (
+    ClassTicker,
+    Contract,
     Order,
     OrderGroup,
     OrderLeg,
     OrderOutcome,
     OrderSide,
+    Ticker,
 )
 
 

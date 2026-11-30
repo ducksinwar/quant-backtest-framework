@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from backtester.data.typed_providers.fx_rate_provider import FxRateProvider
+from backtester import FxRateProvider
 
 
 class _MockFeed:

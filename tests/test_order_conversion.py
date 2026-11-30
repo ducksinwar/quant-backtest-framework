@@ -17,34 +17,35 @@ import dataclasses
 
 import pytest
 
-from backtester.action_group_log import ActionGroupLog
-from backtester.actions import (
+from backtester import (
     Action,
     ActionGroup,
+    ActionGroupLog,
     ActionType,
     AggregationContext,
+    ClassTicker,
+    Contract,
     ContractSpec,
+    LegSnapshot,
     LegSpec,
+    LegState,
+    OrderGroup,
+    OrderMappingBuilder,
+    OrderSide,
+    PositionBook,
     PROVENANCE_SIGNAL,
     Side,
+    StrategyStructure,
+    StructureSnapshot,
     StructureSpec,
+    Ticker,
+    TradeSnapshot,
     TradeSpec,
 )
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.order_conversion import (
+from backtester.pipeline.order_conversion import (
     action_group_to_order_group,
     build_order_groups,
 )
-from backtester.order_mapping import OrderMappingBuilder
-from backtester.orders import OrderGroup, OrderSide
-from backtester.position_book import (
-    LegSnapshot,
-    PositionBook,
-    StructureSnapshot,
-    TradeSnapshot,
-)
-from backtester.strategy_structure import StrategyStructure
 
 TRADE_ID = "T1"
 STRUCTURE_ID = "S1"

@@ -5,12 +5,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Callable
 
-from backtester.action_group_log import ActionGroupLog
-from backtester.actions import ActionGroup
-from backtester.calendar_provider import CalendarProvider
-from backtester.data_view import DataView
-from backtester.identifiers import ClassTicker
-from backtester.position_book import PositionBook
+from backtester.pipeline.action_group_log import ActionGroupLog
+from backtester.pipeline.actions import ActionGroup
+from backtester.market.calendar_provider import CalendarProvider
+from backtester.market.data_view import DataView
+from backtester.market.identifiers import ClassTicker
+from backtester.book.position_book import PositionBook
 
 
 class BaseSignal(ABC):

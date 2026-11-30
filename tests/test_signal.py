@@ -5,17 +5,21 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from backtester.action_group_log import ActionGroupLog
-from backtester.actions import ActionGroup, ActionType, PROVENANCE_SIGNAL, Side
-from backtester.data_view import DataView
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.position_book import (
+from backtester import (
+    ActionGroup,
+    ActionGroupLog,
+    ActionType,
+    BaseSignal,
+    ClassTicker,
+    DataView,
     LegSnapshot,
     PositionBook,
+    PROVENANCE_SIGNAL,
+    Side,
     StructureSnapshot,
+    Ticker,
     TradeSnapshot,
 )
-from backtester.signals.base_signal import BaseSignal
 from backtester.signals.sma_crossover import SMACrossoverSignal
 
 

@@ -3,27 +3,30 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 import pytest
-from backtester.cost_model import CostModel, EquityCostCalculator
-from backtester.execution import (
+from backtester import (
+    ClassTicker,
+    Contract,
+    CostModel,
+    EquityCostCalculator,
+    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
-)
-from backtester.execution_log import ExecutionGroupLog
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.metrics_registry import METRIC_CALCULATORS
-from backtester.order_mapping import OrderMapping
-from backtester.orders import (
+    LegState,
+    METRIC_CALCULATORS,
     Order,
     OrderGroup,
     OrderLeg,
+    OrderMapping,
     OrderOutcome,
     OrderSide,
+    StrategyStructure,
+    Summary,
+    Ticker,
+    Trade,
 )
-from backtester.strategy_structure import StrategyStructure
-from backtester.summary import Summary
-from backtester.trade import Trade
+from backtester.analysis.missing_data import apply_missing_masks, missing_masks
+from backtester.analysis.structure_dataset import extract_structure_data
 
 
 def _generate(summary, trades, cost_model, **kwargs):
@@ -489,14 +492,14 @@ class TestSummaryNoOutputReturnsDict:
 
 class TestSummaryRegistryExtensibility:
     def test_every_registered_report_is_reachable_from_the_package(self):
-        import backtester.reports as reports_pkg
-        from backtester.reports._registry import REPORTS
+        import backtester.analysis.reports as reports_pkg
+        from backtester.analysis.reports._registry import REPORTS
         for cls in REPORTS.values():
             assert getattr(reports_pkg, cls.__name__) is cls
 
     def test_registry_extensibility(self):
-        from backtester.metrics_registry import BaseMetricCalculator, METRIC_CALCULATORS
-        from backtester.reports import REPORTS, BaseReport
+        from backtester import BaseMetricCalculator, METRIC_CALCULATORS
+        from backtester.analysis.reports import REPORTS, BaseReport
 
         original_calcs = dict(METRIC_CALCULATORS)
         original_reports = dict(REPORTS)
@@ -610,7 +613,7 @@ class TestSummaryReportDispatch:
     def test_local_currency_report_receives_local_data_and_fx(
         self, monkeypatch,
     ):
-        from backtester.reports import REPORTS, BaseReport
+        from backtester.analysis.reports import REPORTS, BaseReport
 
         captured = {}
 
@@ -883,16 +886,16 @@ class TestSummaryFXConversion:
             "delta": [0.0, 10.0, float("nan"), 12.0],
         }
 
-        rows = summary._extract_structure_data([trade], {}, self.TRADING_DAYS)
-        masks = summary._missing_masks(rows, self.TRADING_DAYS)
-        summary._apply_missing_masks(rows, self.TRADING_DAYS, masks)
+        rows = extract_structure_data([trade], {}, self.TRADING_DAYS)
+        masks = missing_masks(rows, self.TRADING_DAYS)
+        apply_missing_masks(rows, self.TRADING_DAYS, masks)
 
         # BBB has a real value on AAA's gap day, so it is deferred by 9.0.
         assert rows[1]["gross"].tolist() == pytest.approx([0.0, 50.0, 0.0, 14.0])
         gross_once = [r["gross"].copy() for r in rows]
         ts_once = rows[0]["delta_ts"].copy()
 
-        summary._apply_missing_masks(rows, self.TRADING_DAYS, masks)
+        apply_missing_masks(rows, self.TRADING_DAYS, masks)
 
         for row, first in zip(rows, gross_once):
             assert row["gross"].to_numpy().tobytes() == first.to_numpy().tobytes()
@@ -926,13 +929,13 @@ class TestSummaryFXConversion:
             float(value) for value in pnl
         ]
 
-        rows = summary._extract_structure_data([trade], {}, trading_days)
-        masks = summary._missing_masks(rows, trading_days)
+        rows = extract_structure_data([trade], {}, trading_days)
+        masks = missing_masks(rows, trading_days)
         assert int(masks[trade.trade_id].sum()) == 20
 
-        summary._apply_missing_masks(rows, trading_days, masks)
+        apply_missing_masks(rows, trading_days, masks)
         once = [row["gross"].copy() for row in rows]
-        summary._apply_missing_masks(rows, trading_days, masks)
+        apply_missing_masks(rows, trading_days, masks)
         for row, first in zip(rows, once):
             assert row["gross"].to_numpy().tobytes() == first.to_numpy().tobytes()
 

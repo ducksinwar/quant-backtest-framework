@@ -2,8 +2,7 @@ import os
 
 import pandas as pd
 import pytest
-from backtester.data.csv_backend import CsvBackend
-from backtester.identifiers import ClassTicker
+from backtester import CsvBackend, ClassTicker
 
 
 @pytest.fixture

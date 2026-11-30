@@ -1,9 +1,6 @@
 import pandas as pd
 import pytest
-from backtester.calendar_provider import ALL_CODE
-from backtester.data.csv_backend import CsvBackend
-from backtester.data.data_feed import DataFeed
-from backtester.identifiers import ClassTicker
+from backtester import ALL_CODE, CsvBackend, DataFeed, ClassTicker
 
 
 @pytest.fixture
@@ -363,7 +360,7 @@ class TestLatestObservation:
             )
 
         monkeypatch.setattr(
-            "backtester.data.data_feed.pd.date_range", _no_dense
+            "backtester.market.data.data_feed.pd.date_range", _no_dense
         )
         assert feed.get_latest_observation(
             "eod_prices", "2024-01-05", "TEST"

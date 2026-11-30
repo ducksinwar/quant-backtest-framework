@@ -13,9 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from backtester.data.csv_backend import CsvBackend
-from backtester.data.data_feed import DataFeed
-from backtester.data_view import DataView, DataViewCutoffError
+from backtester import CsvBackend, DataFeed, DataView, DataViewCutoffError
 
 #: The real anomalous day: the HK calendar closes 2013-08-14 while the price
 #: series has a row for it.

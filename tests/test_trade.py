@@ -1,8 +1,5 @@
 import pytest
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.strategy_structure import StrategyStructure
-from backtester.trade import Trade
+from backtester import ClassTicker, Ticker, Contract, LegState, StrategyStructure, Trade
 
 
 class TestTrade:

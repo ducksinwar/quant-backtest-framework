@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from backtester.order_mapping import OrderMapping, OrderMappingBuilder
+from backtester import OrderMapping, OrderMappingBuilder
 
 
 def _frozen():

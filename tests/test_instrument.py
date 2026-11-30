@@ -1,6 +1,5 @@
 import pytest
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
+from backtester import ClassTicker, Ticker, Contract, LegState
 
 
 class TestContract:

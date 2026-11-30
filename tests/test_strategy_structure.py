@@ -1,7 +1,5 @@
 import pytest
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.strategy_structure import StrategyStructure
+from backtester import ClassTicker, Ticker, Contract, LegState, StrategyStructure
 
 
 def _leg_state(ticker="SPY", size=100.0, entry=440.0, price=450.0,

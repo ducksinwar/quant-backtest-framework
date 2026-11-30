@@ -9,23 +9,24 @@ import dataclasses
 
 import pytest
 
-from backtester.action_group_log import ActionGroupLog
-from backtester.actions import (
+from backtester import (
     Action,
     ActionGroup,
+    ActionGroupLog,
     ActionType,
     AggregationContext,
+    ClassTicker,
     ContractSpec,
     LegSpec,
+    PositionBook,
     PROVENANCE_AUTO_UNWIND_RULE,
     PROVENANCE_SIGNAL,
     Side,
     StructureSpec,
+    Synthesis,
+    Ticker,
     TradeSpec,
 )
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.position_book import PositionBook
-from backtester.synthesis import Synthesis
 
 
 def _group(ticker="SPY", size=100, *, provenance=PROVENANCE_SIGNAL):

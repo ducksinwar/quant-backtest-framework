@@ -1,6 +1,6 @@
 """Typed identifiers: one name, one scope, no silent interchange."""
 
-from backtester.identifiers import ClassTicker, Ticker
+from backtester import ClassTicker, Ticker
 
 
 class TestConstruction:

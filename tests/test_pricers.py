@@ -1,10 +1,7 @@
 from unittest.mock import MagicMock
 
 import pytest
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract
-from backtester.pricers.base_pricer import BasePricer
-from backtester.pricers.equity_pricer import EquityPricer
+from backtester import ClassTicker, Ticker, Contract, BasePricer, EquityPricer
 
 
 class TestBasePricer:

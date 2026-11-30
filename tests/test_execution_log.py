@@ -2,15 +2,20 @@ import dataclasses
 
 import pytest
 
-from backtester.execution import (
+from backtester import (
+    ClassTicker,
+    Contract,
+    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
+    Order,
+    OrderGroup,
+    OrderLeg,
+    OrderOutcome,
+    OrderSide,
+    Ticker,
 )
-from backtester.execution_log import ExecutionGroupLog
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract
-from backtester.orders import Order, OrderGroup, OrderLeg, OrderOutcome, OrderSide
 
 
 def _fill(ticker="SPY", size=5.0, price=100.0):

@@ -4,21 +4,27 @@ import warnings
 
 import pytest
 
-from backtester.backtest_engine import AssetClassConfig
-from backtester.execution import (
+from backtester import (
+    AssetClassConfig,
+    BasePricer,
+    ClassTicker,
+    Contract,
     ExecutionBackend,
     ExecutionContext,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
+    LegState,
+    Order,
+    OrderGroup,
+    OrderLeg,
+    OrderOutcome,
+    OrderSide,
     SimulatedExecution,
+    StrategyStructure,
+    Ticker,
+    Trade,
 )
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.orders import Order, OrderGroup, OrderOutcome, OrderLeg, OrderSide
-from backtester.pricers.base_pricer import BasePricer
-from backtester.strategy_structure import StrategyStructure
-from backtester.trade import Trade
 
 
 class _StubPricer:

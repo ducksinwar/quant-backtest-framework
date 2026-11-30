@@ -8,56 +8,62 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import backtester.backtest_engine as engine_module
-from backtester.backtest_engine import AssetClassConfig, BacktestConfig, Backtester, BacktestResult
-from backtester.calendar_provider import CalendarProvider
-from backtester.data.csv_backend import CsvBackend
-from backtester.data.data_feed import DataFeed
-from backtester.data.typed_providers.equity_price_provider import EquityPriceProvider
-from backtester.execution import (
+import backtester.engine.backtester as engine_module
+from backtester import (
+    Action,
+    ActionGroup,
+    ActionGroupLog,
+    ActionType,
+    AggregationContext,
+    AssetClassConfig,
+    BacktestConfig,
+    Backtester,
+    BacktestResult,
+    CalendarProvider,
+    ClassTicker,
+    Contract,
+    ContractSpec,
+    CsvBackend,
+    DataFeed,
+    EquityPriceProvider,
+    EquityPricer,
     ExecutionBackend,
+    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
-    signed_order_quantity,
-)
-from backtester.execution_log import ExecutionGroupLog
-from backtester.identifiers import ClassTicker, Ticker
-from backtester.instruments import Contract, LegState
-from backtester.pricers.equity_pricer import EquityPricer
-from backtester.position_book import (
     LegSnapshot,
-    PositionBook,
-    StructureSnapshot,
-    TradeSnapshot,
-)
-from backtester.actions import (
-    Action,
-    ActionGroup,
-    ActionType,
-    AggregationContext,
-    ContractSpec,
     LegSpec,
-    PROVENANCE_AUTO_UNWIND_RULE,
-    PROVENANCE_HEDGE_REBALANCE_RULE,
-    PROVENANCE_SIGNAL,
-    Side,
-    StructureSpec,
-    TradeSpec,
-)
-from backtester.action_group_log import ActionGroupLog
-from backtester.order_conversion import action_group_to_order_group
-from backtester.orders import (
+    LegState,
     Order,
     OrderGroup,
     OrderLeg,
     OrderOutcome,
     OrderSide,
+    PositionBook,
+    PROVENANCE_AUTO_UNWIND_RULE,
+    PROVENANCE_HEDGE_REBALANCE_RULE,
+    PROVENANCE_SIGNAL,
+    Side,
+    StrategyStructure,
+    StructureSnapshot,
+    StructureSpec,
+    Summary,
+    Ticker,
+    Trade,
+    TradeSnapshot,
+    TradeSpec,
 )
+from backtester.pipeline.execution import signed_order_quantity
+from backtester.book.position_book import build_position_book
+from backtester.engine.commit import (
+    _build_structure_from_order,
+    commit_order_group,
+)
+from backtester.engine.pnl import compute_daily_pnl
+from backtester.engine.risk import compute_risk_measures
+from backtester.pipeline.order_conversion import action_group_to_order_group
 from backtester.signals.sma_crossover import SMACrossoverSignal
-from backtester.strategy_structure import StrategyStructure
-from backtester.summary import Summary
-from backtester.trade import Trade
 
 #: Committed fixtures (the example's dataset).
 MARKET_DATA_DIR = Path(__file__).resolve().parents[1] / "market_data"
@@ -299,7 +305,7 @@ class TestSnapshotLifecycleAndTagBags:
         trade.add_structure(structure, "2024-01-05")
         bt._active_trades = [trade]
 
-        snap = bt._build_position_book("2024-01-05").trades[0]
+        snap = build_position_book(bt.active_trades, "2024-01-05").trades[0]
         assert snap.entry_date == "2024-01-05"
         assert snap.tags == ("trade_a",)
         assert snap.structures[0].entry_date == "2024-01-05"
@@ -333,7 +339,7 @@ class TestSnapshotLifecycleAndTagBags:
 
         bt._active_trades = [trade]
 
-        live_only = bt._build_position_book("2024-01-04").trades[0]
+        live_only = build_position_book(bt.active_trades, "2024-01-04").trades[0]
         assert [s.structure_id for s in live_only.structures] == ["S_LIVE"]
 
     def test_snapshot_preserves_duplicate_leg_tags(self):
@@ -345,7 +351,7 @@ class TestSnapshotLifecycleAndTagBags:
         trade.add_structure(structure, "2024-01-05")
         bt._active_trades = [trade]
 
-        snap = bt._build_position_book("2024-01-05").trades[0]
+        snap = build_position_book(bt.active_trades, "2024-01-05").trades[0]
         assert snap.structures[0].legs[0].tags == ("dup", "dup")
 
     def test_missing_entry_date_is_none_never_empty_string(self):
@@ -353,7 +359,7 @@ class TestSnapshotLifecycleAndTagBags:
         trade = Trade(trade_id="T1")  # no structure yet: entry_date is None
         bt._active_trades = [trade]
 
-        snap = bt._build_position_book("2024-01-05").trades[0]
+        snap = build_position_book(bt.active_trades, "2024-01-05").trades[0]
         assert snap.entry_date is None
         assert snap.entry_date != ""
 
@@ -928,7 +934,7 @@ class TestSnapshotRiskMeasures:
             _RiskPricer(),
             _make_mock_signal(orders_lookup=self._orders()),
         )
-        book = bt._build_position_book("2024-01-05")
+        book = build_position_book(bt.active_trades, "2024-01-05")
         leg = book.trades[0].structures[0].legs[0]
         assert leg.risk_measures == {"delta": 50.0}
 
@@ -947,7 +953,7 @@ class TestSnapshotRiskMeasures:
         leg_state = bt.active_trades[0].active_structures[0].legs[0]
         assert np.isnan(leg_state.risk_measures["delta"][-1])
 
-        book = bt._build_position_book("2024-01-05")
+        book = build_position_book(bt.active_trades, "2024-01-05")
         leg = book.trades[0].structures[0].legs[0]
         assert leg.risk_measures == {}
 
@@ -981,7 +987,7 @@ class TestRiskMeasureRecording:
         # 0.5 per unit x 50 (TESTX) x 100 units, one value per day.
         assert leg_state.risk_measures["delta"] == pytest.approx([2500.0] * 4)
 
-        book = bt._build_position_book("2024-01-05")
+        book = build_position_book(bt.active_trades, "2024-01-05")
         leg = book.trades[0].structures[0].legs[0]
         assert leg.risk_measures == {"delta": 2500.0}
 
@@ -1322,7 +1328,7 @@ class TestUnwindShapeEquivalence:
         )
 
     def _dispatch(self, bt, group, date, trade=None):
-        from backtester.execution import SimulatedExecution
+        from backtester import SimulatedExecution
 
         record = bt.action_group_log.append(group, date)
         ctx = self._ctx_for(trade, bt)
@@ -1718,7 +1724,7 @@ class TestCommitPreconditionTripwire:
         )
 
     def _open_trade(self, bt, size=40.0):
-        from backtester.execution import SimulatedExecution
+        from backtester import SimulatedExecution
 
         record = bt.action_group_log.append(
             _new_trade("TEST", size), "2024-01-02"
@@ -1790,7 +1796,11 @@ class TestCommitPreconditionTripwire:
             record, "structure-1", "missing", "TEST", 10.0
         )
         with pytest.raises(ValueError, match="is not in the live book"):
-            bt._commit_order_group(order_group, record, "2024-01-03")
+            commit_order_group(
+                bt.active_trades, bt.trade_history, bt.order_mapping_builder,
+                bt._config.asset_class_configs, order_group, record,
+                "2024-01-03",
+            )
 
     def test_commit_raises_when_structure_missing(self, simple_csv):
         bt = self._engine(simple_csv)
@@ -1807,7 +1817,11 @@ class TestCommitPreconditionTripwire:
             record, "missing", trade.trade_id, "TEST", 10.0
         )
         with pytest.raises(ValueError, match="is not active"):
-            bt._commit_order_group(order_group, record, "2024-01-03")
+            commit_order_group(
+                bt.active_trades, bt.trade_history, bt.order_mapping_builder,
+                bt._config.asset_class_configs, order_group, record,
+                "2024-01-03",
+            )
 
     def test_commit_raises_when_unmatched_leg_ticker(self, simple_csv):
         """The fill's contract ticker is not in the target structure."""
@@ -1833,7 +1847,11 @@ class TestCommitPreconditionTripwire:
             10.0,
         )
         with pytest.raises(RuntimeError, match="does not match structure leg"):
-            bt._commit_order_group(order_group, record, "2024-01-03")
+            commit_order_group(
+                bt.active_trades, bt.trade_history, bt.order_mapping_builder,
+                bt._config.asset_class_configs, order_group, record,
+                "2024-01-03",
+            )
 
     def test_commit_raises_when_unwind_exceeds_size(self, simple_csv):
         bt = self._engine(simple_csv)
@@ -1857,7 +1875,11 @@ class TestCommitPreconditionTripwire:
             record, structure.structure_id, trade.trade_id, "TEST", 60.0
         )
         with pytest.raises(RuntimeError, match="would flip"):
-            bt._commit_order_group(order_group, record, "2024-01-03")
+            commit_order_group(
+                bt.active_trades, bt.trade_history, bt.order_mapping_builder,
+                bt._config.asset_class_configs, order_group, record,
+                "2024-01-03",
+            )
 
 
 class TestBacktesterActionGroupLog:
@@ -2247,7 +2269,7 @@ class TestBacktesterExecutionSeam:
     def test_unwind_passes_fill_prices_to_apply_deltas(
         self, simple_csv, monkeypatch
     ):
-        from backtester.strategy_structure import StrategyStructure
+        from backtester import StrategyStructure
 
         events = []
         original_apply = StrategyStructure.apply_deltas
@@ -2612,27 +2634,27 @@ class TestTupleKeyedDispatch:
 
     def test_pnl_uses_the_tuple_key(self):
         bt, pricer = self._engine(("equity", "spot"))
-        bt._compute_pnl_for_date("2024-01-03")
+        compute_daily_pnl(bt.active_trades, bt._config.asset_class_configs, "2024-01-03")
         assert pricer.price_calls == ["2024-01-03"]
 
     def test_pnl_rejects_a_bare_asset_class_key(self):
         bt, _pricer = self._engine("equity")
         with pytest.raises(ValueError, match="Unknown instrument"):
-            bt._compute_pnl_for_date("2024-01-03")
+            compute_daily_pnl(bt.active_trades, bt._config.asset_class_configs, "2024-01-03")
 
     def test_risk_uses_the_tuple_key(self):
         bt, pricer = self._engine(("equity", "spot"))
         bt._config.asset_class_configs[("equity", "spot")].risk_measures = [
             "delta"
         ]
-        bt._compute_risk_for_date("2024-01-03")
+        compute_risk_measures(bt.active_trades, bt._config.asset_class_configs, "2024-01-03")
         assert pricer.valuation_calls == ["2024-01-03"]
 
     def test_risk_skips_a_bare_asset_class_key(self):
         bt, pricer = self._engine("equity")
         bare_key = "equity"
         bt._config.asset_class_configs[bare_key].risk_measures = ["delta"]
-        bt._compute_risk_for_date("2024-01-03")
+        compute_risk_measures(bt.active_trades, bt._config.asset_class_configs, "2024-01-03")
         assert pricer.valuation_calls == []
 
     def test_risk_bare_key_silently_skips_pin(self):
@@ -2643,7 +2665,7 @@ class TestTupleKeyedDispatch:
         bt, pricer = self._engine("equity")
         bt._config.asset_class_configs["equity"].risk_measures = ["delta"]
         leg = bt.active_trades[0].active_structures[0].legs[0]
-        bt._compute_risk_for_date("2024-01-03")
+        compute_risk_measures(bt.active_trades, bt._config.asset_class_configs, "2024-01-03")
         assert pricer.valuation_calls == []
         assert leg.risk_measures == {}
 
@@ -2678,7 +2700,7 @@ class TestTupleKeyedDispatch:
         record = types.SimpleNamespace(
             per_action_fill_status={"a1": {"t1": {"s1": (fill,)}}}
         )
-        structure = bt._build_structure_from_order(
+        structure = _build_structure_from_order(
             order,
             "2024-01-03",
             None,
@@ -2693,6 +2715,8 @@ class TestTupleKeyedDispatch:
                     1.0,
                 ),
             ),
+            bt.order_mapping_builder,
+            bt._config.asset_class_configs,
         )
         assert structure.legs[0].pricing_inputs == {"spot": [101.0]}
 

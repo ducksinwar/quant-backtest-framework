@@ -25,15 +25,11 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from backtester.calendar_provider import (
-    ALL_CODE,
+from backtester import ALL_CODE, CalendarProvider, CsvBackend, DataFeed, ClassTicker
+from backtester.market.calendar_provider import (
     _MAX_LOOKAHEAD_DAYS,
-    CalendarProvider,
     is_valid_calendar_day,
 )
-from backtester.data.csv_backend import CsvBackend
-from backtester.data.data_feed import DataFeed
-from backtester.identifiers import ClassTicker
 
 TEST_DATA_DIR = Path(__file__).parent / "test_data"
 
