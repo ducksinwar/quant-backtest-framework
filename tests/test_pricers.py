@@ -61,7 +61,8 @@ class TestEquityPricer:
     def test_resolve_instrument_pass_through(self, pricer):
         leg_dict = {
             "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-            "asset_class": "equity", "multiplier": 1.0,
+            "asset_class": "equity", "instrument": "spot",
+            "multiplier": 1.0, "currency": "USD",
         }
         result = pricer.resolve_instrument(leg_dict, "2024-01-15")
         assert isinstance(result, Contract)
@@ -72,7 +73,8 @@ class TestEquityPricer:
     def test_resolve_instrument_preserves_extra_keys(self, pricer):
         leg_dict = {
             "class_ticker": "0700.HK", "ticker": "0700.HK",
-            "size": 1000, "multiplier": 1.0, "currency": "HKD",
+            "size": 1000, "asset_class": "equity", "instrument": "spot",
+            "multiplier": 1.0, "currency": "HKD",
         }
         result = pricer.resolve_instrument(leg_dict, "2024-01-15")
         assert isinstance(result, Contract)
@@ -92,6 +94,8 @@ class TestEquityPricer:
                 "asset_class": "equity",
                 "underlying": "SPY",
                 "instrument": "spot",
+                "multiplier": 1.0,
+                "currency": "USD",
                 "size": 100,
             },
             "2024-01-15",
@@ -108,12 +112,40 @@ class TestEquityPricer:
         c = pricer.resolve_instrument(
             {
                 "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-                "asset_class": "equity",
+                "asset_class": "equity", "instrument": "spot",
+                "multiplier": 1.0, "currency": "USD",
             },
             "2024-01-15",
         )
         assert "tags" not in c.params
         assert "cost_leg" not in c.params
+
+    def test_a_missing_identity_field_is_a_key_error(self):
+        # No fabricated identity: a resolved leg dict that omits one of the
+        # four stamped fields fails here, not five layers downstream.
+        # ``underlying`` is the exception -- ``Contract`` self-heals it.
+        pricer = EquityPricer(MagicMock())
+        for missing in ("asset_class", "instrument", "multiplier", "currency"):
+            leg_dict = {
+                "class_ticker": "SPY", "ticker": "SPY", "size": 100,
+                "asset_class": "equity", "instrument": "spot",
+                "multiplier": 1.0, "currency": "USD",
+            }
+            del leg_dict[missing]
+            with pytest.raises(KeyError):
+                pricer.resolve_instrument(leg_dict, "2024-01-15")
+
+    def test_a_missing_underlying_self_heals(self):
+        pricer = EquityPricer(MagicMock())
+        c = pricer.resolve_instrument(
+            {
+                "class_ticker": "SPY", "ticker": "SPY", "size": 100,
+                "asset_class": "equity", "instrument": "spot",
+                "multiplier": 1.0, "currency": "USD",
+            },
+            "2024-01-15",
+        )
+        assert c.underlying == "SPY"
 
     def test_pricing_inputs_returns_empty_dict(self, pricer, contract):
         result = pricer.pricing_inputs(contract, "2024-01-15")

@@ -11,10 +11,10 @@ from backtester import (
     ActionType,
     BaseSignal,
     ClassTicker,
+    Contract,
     DataView,
     LegSnapshot,
     PositionBook,
-    PROVENANCE_SIGNAL,
     Side,
     StructureSnapshot,
     Ticker,
@@ -25,8 +25,11 @@ from backtester.signals.sma_crossover import SMACrossoverSignal
 
 def _position_book(ticker="SPY", trade_id="trade_1", structure_id="S1", size=100.0):
     leg = LegSnapshot(
-        ticker=ticker,
-        asset_class="equity",
+        contract=Contract(
+            class_ticker=ClassTicker(ticker),
+            ticker=Ticker(ticker),
+            asset_class="equity",
+        ),
         size=size,
         entry_price=450.0,
         current_price=455.0,
@@ -202,8 +205,9 @@ class TestSMACrossoverSignal:
         assert len(groups) == 1
         group = groups[0]
         assert isinstance(group, ActionGroup)
-        assert group.provenance == PROVENANCE_SIGNAL
-        # Signals own neither identifier; the loop stamps both at emission.
+        # Signals own neither identifier nor the provenance; the loop's log
+        # stamps all three at emission.
+        assert group.provenance is None
         assert group.action_group_id is None
         assert group.emission_date is None
 

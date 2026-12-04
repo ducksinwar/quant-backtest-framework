@@ -2,10 +2,10 @@ import dataclasses
 
 import pytest
 
+from backtester.pipeline.execution_log import ExecutionGroupLog
 from backtester import (
     ClassTicker,
     Contract,
-    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
@@ -109,3 +109,37 @@ class TestExecutionGroupLog:
         assert rec.order_group.orders[0].order_id == "o1"
         assert rec.fills["o1"][0].contract.ticker == Ticker("SPY")
         assert rec.fills["o1"][0].signed_size == 5.0
+
+
+class TestSealing:
+    """A finished run's log is write-once."""
+
+    def test_append_after_freeze_raises(self):
+        log = ExecutionGroupLog()
+        log.append(_record(order_group_id="g1"))
+        log.freeze()
+        with pytest.raises(RuntimeError, match="is sealed"):
+            log.append(_record(order_group_id="g2"))
+        assert len(log) == 1
+
+    def test_freeze_twice_is_a_no_op(self):
+        log = ExecutionGroupLog()
+        log.freeze()
+        log.freeze()
+        with pytest.raises(RuntimeError, match="is sealed"):
+            log.append(_record())
+
+    def test_freezing_an_empty_log_is_legal(self):
+        # Cold start rebuilds from restored records and then seals.
+        log = ExecutionGroupLog()
+        log.freeze()
+        assert len(log) == 0
+        with pytest.raises(RuntimeError, match="is sealed"):
+            log.append(_record())
+
+    def test_reads_still_work_after_freeze(self):
+        log = ExecutionGroupLog()
+        rec = log.append(_record(order_group_id="g1"))
+        log.freeze()
+        assert log.records == (rec,)
+        assert log.record_for_group("g1") is rec

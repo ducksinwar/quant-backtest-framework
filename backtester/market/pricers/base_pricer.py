@@ -21,11 +21,19 @@ class BasePricer(ABC):
     _INFRA_KEYS = frozenset(CONTRACT_SPEC_KEYS) | (LEG_DICT_INFRA_KEYS - {"tags"})
 
     def _build_contract(self, resolved: dict) -> Contract:
-        """Wrap the two identifiers at the dict -> object boundary.
+        """Wrap the resolved leg dict at the dict -> object boundary.
 
-        Both are direct-indexed: a resolved leg dict always carries them, and
-        a ``.get`` default would put ``None`` into a required field silently
-        instead of failing here.
+        All five identity fields are direct-indexed, because a resolved leg
+        dict always carries them and a ``.get`` default would silently stamp
+        fabricated identity -- ``asset_class`` of ``"equity"``, ``multiplier``
+        of ``1.0``, ``currency`` of ``"USD"`` -- onto an instrument whose
+        reference row never said so.  A missing key is a resolver bug and must
+        fail here as ``KeyError`` instead of five layers later.
+
+        ``underlying`` is the one exception: it may legitimately be absent,
+        because ``Contract`` self-heals it to the instrument ticker.  It is
+        read with ``.get`` and **no** default, so "not supplied" stays
+        distinguishable from "supplied as ``None``".
         """
         params = {
             k: v for k, v in resolved.items() if k not in self._INFRA_KEYS
@@ -33,11 +41,11 @@ class BasePricer(ABC):
         kwargs = {
             "class_ticker": ClassTicker(resolved["class_ticker"]),
             "ticker": Ticker(resolved["ticker"]),
-            "asset_class": resolved.get("asset_class", "equity"),
+            "asset_class": resolved["asset_class"],
             "underlying": resolved.get("underlying"),
-            "instrument": resolved.get("instrument", "spot"),
-            "multiplier": resolved.get("multiplier", 1.0),
-            "currency": resolved.get("currency", "USD"),
+            "instrument": resolved["instrument"],
+            "multiplier": resolved["multiplier"],
+            "currency": resolved["currency"],
             "params": params,
         }
         return Contract(**kwargs)

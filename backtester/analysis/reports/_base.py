@@ -5,14 +5,14 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from backtester.analysis.reports._schema import ConfigValue
+
 if TYPE_CHECKING:
     from backtester.analysis.structure_dataset import StructureDataset
     from backtester.analysis.summary import Summary
 
 
 class BaseReport(ABC):
-    requires_local_currency: bool = False
-
     @abstractmethod
     def build(
         self,
@@ -21,15 +21,21 @@ class BaseReport(ABC):
         dataset: StructureDataset,
         report_config: dict,
         output_name: str,
-        fx_series: dict | None,
     ) -> dict[str, pd.DataFrame]:
         """Render this report's frames from *dataset*.
 
-        ``dataset`` is the report boundary and carries the structure rows in
-        both currency views.  A report reads ``dataset.base``, the converted
-        view; the one report that renders both (``by_underlying``) reads
-        ``dataset.local`` and ``dataset.base``.  ``fx_series`` is the aligned
-        factor cache, handed to a local-currency report and ``None`` to a base
-        one.
+        ``dataset`` is the report boundary: it carries the structure rows in
+        both currency views plus, when applicable, the one ``FxFactor`` those
+        ``base`` rows were converted with.  A report reads what it needs and
+        ignores the rest -- ``dataset.base`` is the converted view,
+        ``by_underlying`` is the one report that also reads ``dataset.local``,
+        and ``dataset.fx`` is ``None`` wherever no conversion happened.
         """
         ...
+
+    #: Every config key this report reads and the validator its value must
+    #: satisfy.  Rebind on a subclass, never mutate: the base mapping is shared
+    #: by every report.  The empty default rejects every key, so a report that
+    #: reads a config must declare it and forgetting to is loud rather than
+    #: silent.
+    config_schema: dict[str, ConfigValue] = {}

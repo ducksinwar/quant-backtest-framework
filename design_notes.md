@@ -702,11 +702,12 @@ The schema is **spec objects + actions + a group**:
   (the modification amount, a positive magnitude on the anchor leg), and
   `action_id` (assigned at emission by the log; last, so positional
   construction keeps its meaning).
-- **`ActionGroup`** — `provenance` (from the documented
-  constants — `"signal"` for alpha), a required `actions` tuple (≥1), and the
-  identifiers the log owns: `action_group_id` / `emission_date` (assigned at
-  emission; the log raises if a signal set either) plus one `action_id` per
-  action.  There is deliberately **no** group-level `tags` (trade-level tags
+- **`ActionGroup`** — a required `actions` tuple (≥1), and the fields the log
+  owns: `action_group_id` / `emission_date`, one `action_id` per action, and
+  `provenance` (assigned at emission; a group that carries one is rejected at
+  construction).  The emitter states `provenance` at the append call —
+  `"signal"` for alpha — and the log stamps it.  There is deliberately **no**
+  group-level `tags` (trade-level tags
   ride `TradeSpec`) and no replacement-lineage field (replacement belongs to
   the deferred scaling rule; see below).
 
@@ -862,12 +863,13 @@ The order pipeline is **two** stateless stages sitting between the signal and
 the execution seam.  It was once a single planned `OrderGenerator` (§3.7's
 legacy note):
 
-1. **Synthesis** (`backtester/synthesis.py`) — the rules that mechanically
+1. **Synthesis** (`backtester/pipeline/synthesis.py`) — the rules that mechanically
    extend a day's decisions, run after the signal has emitted and before any
-   order exists.  A rule is `rule(records, ctx) -> list[ActionGroup]` and
-   returns **only newly created groups**, with `action_group_id` /
-   `emission_date` unset: `Synthesis.run` appends each returned group to the
-   action-group log, which stamps it, and extends the working set.  Synthesis
+   order exists.  A rule is `SynthesisRule(name, fn)`: `fn(records, ctx) ->
+   list[ActionGroup]` returns **only newly created groups**, with
+   `action_group_id` / `emission_date` unset.  `Synthesis.run` appends the
+   rule's whole batch to the action-group log in one call, which stamps it
+   with the declared name, and extends the working set.  Synthesis
    may therefore only **add** — removal and replacement are inexpressible
    rather than checked.  There is no `rules` accessor; the engine builds
    `Synthesis(signal.synthesis_rules)` once per run, before the conversion step.
@@ -1278,6 +1280,7 @@ The `Summary` constructor takes a single dictionary with the following keys:
   - Every other key is either a **report name** or a **group name**.
     - If the key maps to a dictionary that itself contains a `'reports'` key, it is treated as a **report group**. A group must have a `'filter'` key, which applies to all reports inside it.
     - Otherwise, the key is a **report name**, and its value is the report config (which may be `True` or a sub‑dictionary with options like `'include'`, `'annualization'`, etc.). Reports do **not** accept a `'filter'` key; filtering is handled entirely by the root filter and group filters.
+      A report is left out by omitting its key; `None` is not a second way to disable one, and every key in its config must be one the report declares. `include` is either absent — meaning all — or names at least one entry.
   
   Groups can be nested arbitrarily. A report’s effective filter is the logical AND of the root `'filter'` and the filters of all enclosing groups.
 
@@ -1319,8 +1322,10 @@ index; a mismatch raises with the structure id.
 trading_days, ..., execution_log=None, order_mapping=None)` derives the cost
 map from `cost_model.compute_costs(execution_log, order_mapping)`.  If a
 `cost_model` is supplied without both sources, `generate` **fails loud**.
-`_base_structure_data` holds the FX-converted dataset; the unit is the
-structure, and no legacy attribute name is retained.
+`generate` builds the structure rows once, converts them to the base currency
+when an `fx_provider` is supplied, and passes both lists to the report tree;
+nothing is retained on `Summary`.  Per-structure inspection is the §3.11
+surface's job.
 
 **Cost gaps are silent today.**  `CostModel.compute_costs` skips an order in
 three places — no calculator for the `(asset_class, instrument)` key, no fills
@@ -1346,14 +1351,14 @@ Standard reports are predefined templates that compute specific, well‑known ou
 
 | Report name       | Description | Options | Available `'include'` groups |
 |-------------------|-------------|---------|------------------------------|
-| `'equity_curve'` | Daily portfolio‑level equity series. | `include` | `'gross'` (cumulative gross P&L), `'cost'` (cumulative cost), `'net'` (cumulative net P&L), `'decomposition'` (daily P&L decomposition, if configured). If FX rates were supplied, the equity curve also includes the spot FX rate used for each currency conversion (e.g., `fx_USDJPY`). **When `capital` is provided:** `'gross_pct'`, `'cost_pct'`, `'net_pct'` — cumulative P&L expressed as a percentage of capital. If `'include'` is omitted, all groups are produced. |
+| `'equity_curve'` | Daily portfolio‑level equity series. | `include` | `'gross'` (cumulative gross P&L), `'cost'` (cumulative cost), `'net'` (cumulative net P&L), `'decomposition'` (daily P&L decomposition, if configured). On the per-underlying base-currency sheets only, the curve also carries the spot FX rate that underlying's rows were converted with (e.g., `fx_USDJPY`); the portfolio-level curve never carries FX columns. **When `capital` is provided:** `'gross_pct'`, `'cost_pct'`, `'net_pct'` — cumulative P&L expressed as a percentage of capital. If `'include'` is omitted, all groups are produced. |
 
 **Phase 2 – portfolio‑level risk and component P&L**  
 Once risk measures and component P&L are implemented, the equity curve can include daily portfolio‑level series for any aggregated measure that appears at the trade level in `trade_breakdown`. This includes net and gross risk, and net component P&L.  
 **Gross measures at the portfolio level are not computed by summing the gross values of individual trades.** Instead, the correct method is: (1) for each underlying across all trades, compute the net risk time series (signed sum of all legs for that underlying); (2) for each date, take the absolute value of each underlying's net risk; (3) sum those absolute values across all underlyings. This avoids double‑counting that would occur if absolute values were taken at the trade level before underlying‑level netting.  
 These series are controlled by the standard `include` mechanism.
 
-| `'by_underlying'` | One sheet per underlying instrument. | `include` | `'include'` is a **dictionary** mapping metric groups to their sub‑report configs. Supported keys and their sub‑configs:<br>• `'equity_curve'`: `{'include': ['gross','cost','net','decomposition']}`<br>• `'trade_summary'`: `{'include': ['tags','gross_pnl','cost','net_pnl','underlying','holding_days']}`<br>• `'risk'`: `{'include': ['greeks']}`<br>• `'drawdown_table'`: `{'include': ['gross','net'], 'top_n': <int>}`<br>• `'hit_ratio'`: `{'include': ['gross','net'], 'timeframe': 'yearly'\|'monthly'}`<br>• `'metrics'`: `{'include': ['sharpe_gross', …], 'annualization': <int>}`<br>• `'periodic_metrics'`: `{'include': ['sharpe_gross', …], 'timeframe': 'yearly'\|'monthly', 'annualization': <int>}`<br>`'by_underlying'` does **not** accept a `'filter'` key directly. Wrap it in a report group to filter. |
+| `'by_underlying'` | One sheet per underlying instrument. | `include` | `'include'` is a **dictionary** mapping metric groups to their sub‑report configs. The keys are **every registered report except `'by_underlying'` itself**, and that membership is derived from the report registry at build time — registering a report is the only act needed for it to appear in each underlying's block, because there is no second list to keep in step. The consequence is that every registered report must be scopable to a single underlying; a report defined over the whole book would need an explicit exclusion. `'risk'` is listed below ahead of the report itself, as a specification. Current sub‑configs:<br>• `'equity_curve'`: `{'include': ['gross','cost','net','decomposition']}`<br>• `'trade_summary'`: `{'include': ['tags','gross_pnl','cost','net_pnl','underlying','holding_days']}`<br>• `'risk'`: `{'include': ['greeks']}`<br>• `'drawdown_table'`: `{'include': ['gross','net'], 'top_n': <int>}`<br>• `'hit_ratio'`: `{'include': ['gross','net'], 'timeframe': 'yearly'\|'monthly'}`<br>• `'metrics'`: `{'include': ['sharpe_gross', …], 'annualization': <int>}`<br>• `'periodic_metrics'`: `{'include': ['sharpe_gross', …], 'timeframe': 'yearly'\|'monthly', 'annualization': <int>}`<br>`'by_underlying'` does **not** accept a `'filter'` key directly. Wrap it in a report group to filter. |
 
 | `'trade_summary'` | One row per trade with key attributes and P&L. | `include` | `'tags'`, `'gross_pnl'`, `'cost'`, `'net_pnl'`, `'underlying'` (comma‑separated tickers), `'holding_days'` (trading days alive, business days only). **When `capital` is provided:** `'gross_pnl_pct'`, `'cost_pct'`, `'net_pnl_pct'` — trade‑level P&L expressed as a percentage of capital. Trade ID, entry date, and exit date are always included regardless of `include`. If `include` is omitted, all groups are shown. |
 
@@ -1396,7 +1401,7 @@ Rows are output in a single table in the fixed nesting order `leg → structure 
 
 **Output format for `'by_underlying'`:**
 
-When `'by_underlying'` is requested, the `Summary` returns a dictionary keyed by `contract.underlying` (not by ticker, so two tickers on one underlying share a group). Each value is itself a dictionary containing one DataFrame per requested metric group (e.g., `'equity_curve'`, `'drawdown_table'`, `'hit_ratio'`, `'metrics'`). The groups present depend on the `'include'` parameter.
+When `'by_underlying'` is requested, the `Summary` returns a dictionary keyed by `contract.underlying` (not by ticker, so two tickers on one underlying share a group). Each value is itself a dictionary containing one DataFrame per requested metric group (e.g., `'equity_curve'`, `'drawdown_table'`, `'hit_ratio'`, `'metrics'`). The groups present depend on the `'include'` parameter. Within one underlying's block, sheets are emitted in report‑registry order — the order the reports are declared in `_registry.py` — not alphabetically and not in the order of the `'include'` mapping.
 
 In file/sheet naming, the underlying is used directly as the sheet name (e.g., `HSI`, `SPX`). If the `by_underlying` report is inside a group, the group name is prefixed as usual (e.g., `momentum_HSI_equity_curve`). This keeps names short and matches the familiar convention of using the underlying as the identifier.
 
@@ -1426,6 +1431,8 @@ All standard reports return their results as separate DataFrames (or sheets, if 
     'include': ['gross']
 }
 ```
+A report group exists to scope a filter: `filter` is **required** and must be callable, and every report inside the group sees the trades it admits, conjoined with any filter above it. A group without a filter is refused at construction — it would emit a duplicate of its parent's reports under a new name, which is never what was meant.
+
 **Examples with report groups:**
 ```python
 spec = {
@@ -1533,7 +1540,7 @@ summary = Summary(spec)
        - A missing observation in the FX factor series is bridged with the **last known rate** (`factor_used = factor_aligned.ffill()`) *before* conversion: the rate is carried, the converted P&L is not, so a gap day still reports the FX P&L on the running position and the cumulative‑then‑difference method is unchanged. The raw factor (gap intact) is what stays cached in `self._aligned_fx_factors` and what the `fx_<pair>` column reports, so that column is **diagnostic**: on a gap day the total uses the carried rate, and `local × fx_` will not reconcile with that day's converted value. There is no staleness bound, consistent with `reference_price`. An all‑`NaN` factor is treated like a missing pair: warn, leave the structure unconverted. A missing pair file (provider returns `None`) leaves the structure in its local currency with a warning rather than producing an all‑zeros series.
        - Conversion runs **after** missing‑data handling and cost application have been applied to the local‑currency structure data (steps 2 and 3). The `'all_or_nothing'` masks are computed **once**, from the local rows before any mutation (`_missing_masks`), and applied twice (`_apply_missing_masks`): locally, then to the converted rows with the same dict. The second apply is still needed — a local P&L gap on a live, moving‑rate day produces a base‑currency revaluation of the running position, which must be suppressed on that day rather than reported. Base‑currency rows are shallow copies that share their Series with the local rows, so for them the second apply is a no‑op: a masked day already holds `0.0` and there is nothing left to defer. In `'allow_partial'` mode NaN is handled implicitly by aggregation (`fillna(0.0)`); in `'unaggregated'` mode it is preserved by design.
      The base‑currency series from all structures are then aggregated to form the single portfolio‑level equity curve, attribution tables, and risk summaries. Portfolio‑level reports (`equity_curve`, `metrics`, `drawdown_table`, `hit_ratio`, `periodic_metrics`, `trade_summary`) always consume the base‑currency dataset.
-     The FX spot factor used for each conversion is included in the by‑underlying base‑currency sub‑reports (as an additional column, e.g., `fx_EURUSD`), so that the user can distinguish FX‑driven P&L from underlying‑driven P&L.  The overall portfolio equity curve does not carry FX columns.
+     The FX spot factor used for each conversion is included in the by‑underlying base‑currency sub‑reports (as an additional column, e.g., `fx_EURUSD`), so that the user can distinguish FX‑driven P&L from underlying‑driven P&L.  The overall portfolio equity curve does not carry FX columns. The factor rides the sub-report's `StructureDataset` (`dataset.fx`), not the `build()` call: only the report that knows which view it is building sets it, and every other report reads `None`.
      `by_underlying` accepts a `currency` key (`"base"` default, `"local"`, or `"both"`) to emit base‑currency, local‑currency, or dual (suffixed `_local`) per‑underlying sheets.
 
      An underlying that **spans currencies** is base‑only: the base dataset is already converted per structure, so no single `fx_` column applies and no local report is produced.  Under `currency="local"` such a group raises (`ValueError`); under `"both"` the secondary local pass skips it.  Grouping the two conditions in one place is what keeps a multi‑currency underlying from silently producing a mixed‑currency sheet.
@@ -1562,8 +1569,8 @@ A planned `cost_data_gaps` report will surface days where cost data was unavaila
 
 **Internal architecture:**
 
-- A `BaseMetricCalculator` ABC and registry (`backtester/metrics_registry.py`) provide pluggable metric calculators for sharpe, max_drawdown, return, return_pct, annualized_return, calmar, and hit_ratio. The shared helper `_compute_metrics_row` is used by `MetricsReport` and `PeriodicMetricsReport`. Capital‑dependent metrics (annualized_return, return_pct, max_drawdown_pct) are automatically excluded when no capital is set.
-- A `BaseReport` ABC and registry (`backtester/reports/`) provide pluggable report classes for each standard report: equity_curve, trade_summary, metrics, periodic_metrics, hit_ratio, drawdown_table, and by_underlying. The `REPORTS` dict in `__init__.py` maps string names to concrete report classes.
+- A `BaseMetricCalculator` ABC and registry (`backtester/analysis/metrics_registry.py`) provide pluggable metric calculators for sharpe, max_drawdown, return, return_pct, annualized_return, calmar, and hit_ratio. The shared helper `compute_metrics_row` is used by `MetricsReport` and `PeriodicMetricsReport`; it imposes no ordering of its own — the caller passes the column order — and an unknown metric name raises `ValueError` before anything computes. The registry's default order is `default_metric_names()` (every metric, the `_pct` family last). Capital‑dependent metrics (annualized_return, return_pct, max_drawdown_pct) are automatically excluded when no capital is set.
+- A `BaseReport` ABC and registry (`backtester/analysis/reports/`) provide pluggable report classes for each standard report: equity_curve, trade_summary, metrics, periodic_metrics, hit_ratio, drawdown_table, and by_underlying. The `REPORTS` dict lives in `_registry.py`, which `__init__.py` re-exports, and maps string names to concrete report classes. Each report declares `config_schema`, one validator per key, and `spec_validation` reads it from the class, so adding a report needs no edit there.
 - The `Summary` class owns only the shared state (structure data, trading days, capital, missing‑data mode) and exposes public caching helpers (`get_daily_series`, `get_cumulative_series`, `get_trade_totals`) to all registered reports. It dispatches report generation through the `REPORTS` registry with no hard‑coded `_build_*` methods.
 - Adding a new metric or report requires only a new class and a registry entry; the `Summary`'s dispatch code never changes.
 

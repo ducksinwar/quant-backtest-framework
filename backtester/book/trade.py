@@ -26,7 +26,10 @@ class Trade:
                 self.exit_date = date
 
     def _remove_from_active(self, structure):
-        self.active_structures = [
+        # Slice assignment, not rebinding: another holder of the list (an
+        # iterator, a book snapshot, a caller's reference) keeps seeing this
+        # one list and its current contents.
+        self.active_structures[:] = [
             s for s in self.active_structures if s is not structure
         ]
 

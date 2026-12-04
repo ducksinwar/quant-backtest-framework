@@ -20,16 +20,34 @@ import pandas as pd
 
 
 @dataclass(frozen=True)
+class FxFactor:
+    """The conversion that produced a dataset's ``base`` rows.
+
+    ``pair_key`` is the column label (``fx_EURUSD``); ``factor`` is the aligned
+    series, gap-intact, exactly as it was used for the conversion.
+    """
+
+    pair_key: str
+    factor: pd.Series
+
+
+@dataclass(frozen=True)
 class StructureDataset:
     """One report's structure rows, in both currency views.
 
     ``base`` is the converted view every report reads by default.  ``local``
     holds the same structures in their own currency and exists for
     ``by_underlying``, the only report that renders both at once.
+
+    ``fx`` describes the conversion that produced ``base`` -- not the rows in
+    general, since ``local`` was never converted.  It is set only when ``base``
+    was converted from a single non-base currency, which is the only case in
+    which an ``fx_`` column means anything.
     """
 
     local: list[dict]
     base: list[dict]
+    fx: FxFactor | None = None
 
 
 def extract_structure_data(
@@ -38,6 +56,9 @@ def extract_structure_data(
 ) -> list[dict]:
     rows = []
     for trade in trade_history:
+        # Every structure the trade ever held -- closed ones included.  Its
+        # P&L is history, so the report's row set is the full life of the
+        # trade, not whatever is still live today.
         for structure in trade.structure_history:
             leg_series = []
             for leg_state in structure.legs:
@@ -148,6 +169,19 @@ def extract_structure_data(
                 series_list = []
                 for ts_list in lists:
                     if len(ts_list) > 0:
+                        # A measure series is one value per trading day of the
+                        # structure, like the P&L.  A different length would
+                        # either raise from inside pandas or silently
+                        # mis-align, so check it here and name the three facts
+                        # needed to debug it.
+                        if len(ts_list) != len(gross.index):
+                            raise ValueError(
+                                f"structure {structure.structure_id} "
+                                f"(trade {trade.trade_id}): risk measure "
+                                f"{measure!r} has {len(ts_list)} value(s) but "
+                                f"the structure's P&L has "
+                                f"{len(gross.index)} day(s)"
+                            )
                         series_list.append(
                             pd.Series(
                                 ts_list, index=gross.index, dtype=float

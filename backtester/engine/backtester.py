@@ -1,19 +1,25 @@
 import datetime
 from dataclasses import dataclass, replace
-from typing import Tuple
 
 from backtester.book.position_book import PositionBook, build_position_book
 from backtester.book.trade import Trade
-from backtester.pipeline.action_group_log import ActionGroupLog
-from backtester.pipeline.actions import AggregationContext
+from backtester.pipeline.action_group_log import (
+    ActionGroupLog,
+    ActionGroupRecord,
+)
+from backtester.pipeline.actions import (
+    PROVENANCE_SIGNAL,
+    AggregationContext,
+)
 from backtester.pipeline.execution import (
     ExecutionContext,
+    ExecutionGroupRecord,
     ExecutionOutcome,
     SimulatedExecution,
 )
 from backtester.pipeline.execution_log import ExecutionGroupLog
 from backtester.pipeline.order_conversion import build_order_groups
-from backtester.pipeline.order_mapping import OrderMappingBuilder
+from backtester.pipeline.order_mapping import OrderMapping, OrderMappingBuilder
 from backtester.pipeline.synthesis import Synthesis
 from backtester.market.data_view import DataView
 from backtester.engine.commit import commit_order_group
@@ -22,19 +28,19 @@ from backtester.engine.pnl import compute_daily_pnl
 from backtester.engine.risk import compute_risk_measures
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class BacktestResult:
-    trade_history: Tuple[Trade, ...]
-    trading_days: Tuple[str, ...]
-    active_trades: Tuple[Trade, ...]
+    trade_history: tuple[Trade, ...]
+    trading_days: tuple[str, ...]
+    active_trades: tuple[Trade, ...]
     last_processed_date: str
     #: One write-once record per executed order group (append order).
-    execution_log: tuple = ()
+    execution_log: tuple[ExecutionGroupRecord, ...] = ()
     #: One record per emitted action group (append order): the primary
     #: history surface, the twin of ``execution_log``.
-    action_group_log: tuple = ()
+    action_group_log: tuple[ActionGroupRecord, ...] = ()
     #: The frozen conversion sidecar (ownership edges + group pairs).
-    order_mapping: object | None = None
+    order_mapping: OrderMapping | None = None
 
 
 class Backtester:
@@ -91,18 +97,13 @@ class Backtester:
 
     @property
     def action_group_log(self):
-        """The append-only action-group log of the most recent run."""
+        """The action-group log of the most recent run; sealed once it ends."""
         return self._action_group_log
 
     @property
     def execution_log(self):
-        """The write-once execution-group log of the most recent run."""
+        """The execution-group log of the most recent run; sealed once it ends."""
         return self._execution_log
-
-    @property
-    def order_mapping_builder(self):
-        """The live conversion sidecar (frozen into ``order_mapping``)."""
-        return self._order_mapping_builder
 
     @property
     def order_mapping(self):
@@ -126,6 +127,10 @@ class Backtester:
         )
 
         if not self._trading_days:
+            # Nothing ran, but the logs are still this run's final history:
+            # seal them before the result is built.
+            self._action_group_log.freeze()
+            self._execution_log.freeze()
             return BacktestResult(
                 trade_history=(),
                 trading_days=(),
@@ -173,7 +178,7 @@ class Backtester:
             emission_date = ctx.date
             assert emission_date == T, "emission_date must be the loop day"
             records = self._action_group_log.append_many(
-                action_groups, emission_date
+                action_groups, emission_date, provenance=PROVENANCE_SIGNAL
             )
             records = synthesis.run(records, ctx)
 
@@ -199,6 +204,8 @@ class Backtester:
             position_book = build_position_book(self._active_trades, T)
 
         self._order_mapping = self._order_mapping_builder.freeze()
+        self._action_group_log.freeze()
+        self._execution_log.freeze()
         return BacktestResult(
             trade_history=tuple(self._trade_history),
             trading_days=tuple(self._trading_days),

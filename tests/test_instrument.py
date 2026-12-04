@@ -1,3 +1,7 @@
+import copy
+import dataclasses
+import pickle
+
 import pytest
 from backtester import ClassTicker, Ticker, Contract, LegState
 
@@ -61,8 +65,14 @@ class TestContract:
             ticker=Ticker("B"),
             asset_class="equity",
         )
-        c1.params["key"] = "val"
+        # The factory still gives each contract its own mapping -- and that
+        # mapping is now frozen, so "isolated" and "read-only" are the same
+        # fact.
+        with pytest.raises(TypeError, match="read-only"):
+            c1.params["key"] = "val"
+        assert c1.params == {}
         assert c2.params == {}
+        assert c1.params is not c2.params
 
     def test_frozen(self):
         c = Contract(
@@ -84,6 +94,69 @@ class TestContract:
         assert c.asset_class == "equity_future"
         assert c.multiplier == 50.0
         assert c.params["expiry"] == "2025-09-19"
+
+
+class TestContractParamsAreFrozen:
+    """``Contract.params`` is read-only *and* serialisable (design_notes 3.14).
+
+    Serialisation is a contract, and the failure mode of a naive freeze is
+    protocol-dependent -- a bare ``dict`` subclass round-trips at protocols 0-1
+    and fails at 2-5 -- so this is a permanent test, not a probe.
+    """
+
+    def _contract(self):
+        return Contract(
+            class_ticker=ClassTicker("ES"),
+            ticker=Ticker("ESZ26"),
+            asset_class="equity_future",
+            multiplier=50.0,
+            params={"strike": 5000.0, "expiry": "2025-09-19"},
+        )
+
+    @pytest.mark.parametrize(
+        "protocol",
+        [0, 1, 2, 3, 4, 5, pickle.DEFAULT_PROTOCOL],
+    )
+    def test_pickle_round_trip_at_every_protocol(self, protocol):
+        contract = self._contract()
+        loaded = pickle.loads(pickle.dumps(contract, protocol=protocol))
+        assert loaded == contract
+        assert dict(loaded.params) == {"strike": 5000.0, "expiry": "2025-09-19"}
+        with pytest.raises(TypeError, match="read-only"):
+            loaded.params["x"] = 1
+
+    def test_deepcopy_is_read_only_and_equal(self):
+        contract = self._contract()
+        clone = copy.deepcopy(contract)
+        assert clone == contract
+        assert clone.params == contract.params
+        assert clone.params is not contract.params
+        with pytest.raises(TypeError, match="read-only"):
+            clone.params["x"] = 1
+
+    def test_replace_carries_the_new_params_and_stays_frozen(self):
+        contract = self._contract()
+        replaced = dataclasses.replace(contract, params={"strike": 1})
+        assert replaced.params == {"strike": 1}
+        assert contract.params == {"strike": 5000.0, "expiry": "2025-09-19"}
+        with pytest.raises(TypeError, match="read-only"):
+            replaced.params["x"] = 1
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda p: p.__setitem__("x", 1),
+            lambda p: p.__delitem__("strike"),
+            lambda p: p.pop("strike"),
+            lambda p: p.popitem(),
+            lambda p: p.clear(),
+            lambda p: p.update({"x": 1}),
+            lambda p: p.setdefault("x", 1),
+        ],
+    )
+    def test_every_mutator_raises(self, mutate):
+        with pytest.raises(TypeError, match="read-only"):
+            mutate(self._contract().params)
 
 
 class TestLegState:

@@ -5,40 +5,49 @@ from collections import defaultdict
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
-from backtester.analysis.structure_dataset import StructureDataset
+from backtester.analysis.reports._schema import OneOf, SubReports
+from backtester.analysis.structure_dataset import FxFactor, StructureDataset
 
 
 class ByUnderlyingReport(BaseReport):
-    requires_local_currency = True
+    config_schema = {
+        "include": SubReports(),
+        "currency": OneOf({"base", "local", "both"}),
+    }
 
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    def build(self, summary, trades, dataset, report_config, output_name):
         # Deferred on purpose: a module-level import would re-enter the package
-        # while __init__ is still importing this module.
+        # while __init__ is still importing this module -- ``_registry``
+        # imports this module before it defines ``REPORTS``, so a module-level
+        # ``from ..._registry import REPORTS`` here raises ImportError on a
+        # partially initialized module.
         from backtester.analysis.reports import REPORTS
 
-        cfg = summary.normalize_config(report_config)
-        include = cfg.get("include") or {}
+        # Registry order is the emission order: one underlying's sheets are
+        # built in registration order, so a report inserted mid-literal moves
+        # the sheets below it in every block.  Derived rather than listed so
+        # that registration is the only act needed to join the fan-out.
+        sub_reports = tuple(name for name in REPORTS if name != "by_underlying")
+
+        cfg = summary.normalize_config(report_config, "by_underlying")
+        include = cfg.get("include")          # None or a dict
         currency = cfg.get("currency", "base")
 
         # The one report that reads both views.  The dataset already carries
         # both lists, filtered to this report's trades, so the base side is no
         # longer re-derived from the Summary's copy.
         if currency == "local":
-            views = [("local", None, dataset.local)]
+            views = [("local", dataset.local)]
         elif currency == "both":
-            views = [
-                ("base", fx_series, dataset.base),
-                ("local", None, dataset.local),
-            ]
+            views = [("base", dataset.base), ("local", dataset.local)]
         else:  # "base" (default)
-            views = [("base", fx_series, dataset.base)]
+            views = [("base", dataset.base)]
 
-        build_all = not bool(include)
+        build_all = include is None
 
         results: dict[str, pd.DataFrame] = {}
 
-        for view, sub_fx, rows in views:
+        for view, rows in views:
             by_underlying: dict[str, list[dict]] = defaultdict(list)
             for d in rows:
                 by_underlying[d["underlying"]].append(d)
@@ -66,17 +75,14 @@ class ByUnderlyingReport(BaseReport):
                 ):
                     continue
 
-                underlying_fx = None
-                if (
-                    not is_local_pass
-                    and sub_fx is not None
-                    and not spans_currencies
-                ):
+                sub_fx = None
+                if view == "base" and not spans_currencies:
                     pair_key = (
                         f"fx_{group[0]['currency']}{summary.base_currency}"
                     )
-                    if pair_key in sub_fx:
-                        underlying_fx = {pair_key: sub_fx[pair_key]}
+                    factor = summary.fx_factors.get(pair_key)
+                    if factor is not None:
+                        sub_fx = FxFactor(pair_key, factor)
 
                 sub_trades = [
                     t for t in trades
@@ -89,32 +95,21 @@ class ByUnderlyingReport(BaseReport):
                 # one underlying in one view, so there is no converted copy to
                 # carry.  `.base` is therefore not a currency claim.
                 sub_dataset = StructureDataset(
-                    local=group, base=group,
+                    local=group, base=group, fx=sub_fx,
                 )
 
                 def _build_sub_report(name, sub_cfg):
-                    report_cls = REPORTS.get(name)
-                    if report_cls is None:
-                        return
-                    sub_report = report_cls()
+                    sub_report = REPORTS[name]()
                     sub_results.update(
                         sub_report.build(
                             summary, sub_trades, sub_dataset,
-                            sub_cfg, name, underlying_fx,
+                            sub_cfg, name,
                         )
                     )
 
-                sub_names = [
-                    ("equity_curve", "equity_curve"),
-                    ("trade_summary", "trade_summary"),
-                    ("metrics", "metrics"),
-                    ("drawdown_table", "drawdown_table"),
-                    ("hit_ratio", "hit_ratio"),
-                    ("periodic_metrics", "periodic_metrics"),
-                ]
-                for sub_req, sub_name in sub_names:
-                    if build_all or sub_req in include:
-                        sub_cfg = include.get(sub_req, {}) if not build_all else {}
+                for sub_name in sub_reports:
+                    if build_all or sub_name in include:
+                        sub_cfg = include.get(sub_name, {}) if not build_all else {}
                         _build_sub_report(sub_name, sub_cfg)
 
                 for sub_name, sub_df in sub_results.items():

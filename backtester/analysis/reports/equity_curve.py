@@ -3,13 +3,19 @@ from __future__ import annotations
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._schema import Tokens
 
 
 class EquityCurveReport(BaseReport):
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    config_schema = {
+        "include": Tokens({
+            "gross", "cost", "net", "gross_pct", "cost_pct", "net_pct",
+        }),
+    }
+
+    def build(self, summary, trades, dataset, report_config, output_name):
         rows = dataset.base
-        cfg = summary.normalize_config(report_config)
+        cfg = summary.normalize_config(report_config, "equity_curve")
         include = cfg.get("include")
 
         cols = {}
@@ -20,11 +26,8 @@ class EquityCurveReport(BaseReport):
         if include is None or "net" in include:
             cols["net"] = summary.get_cumulative_series(rows, "net")
 
-        if fx_series:
-            # After per-ticker filtering in ByUnderlyingReport, fx_series
-            # contains exactly one pair for this underlying's currency.
-            for pair_key, factor in fx_series.items():
-                cols[pair_key] = factor
+        if dataset.fx is not None:
+            cols[dataset.fx.pair_key] = dataset.fx.factor
 
         if summary.capital is not None and summary.capital > 0:
             if include is None or "gross_pct" in include:

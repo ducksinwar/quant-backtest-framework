@@ -8,7 +8,6 @@ from backtester import (
     Contract,
     CostModel,
     EquityCostCalculator,
-    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
@@ -24,9 +23,12 @@ from backtester import (
     Summary,
     Ticker,
     Trade,
+    default_metric_names,
 )
+from backtester.analysis.metrics_registry import compute_metrics_row
 from backtester.analysis.missing_data import apply_missing_masks, missing_masks
 from backtester.analysis.structure_dataset import extract_structure_data
+from backtester.pipeline.execution_log import ExecutionGroupLog
 
 
 def _generate(summary, trades, cost_model, **kwargs):
@@ -35,6 +37,40 @@ def _generate(summary, trades, cost_model, **kwargs):
         kwargs.setdefault("execution_log", ())
         kwargs.setdefault("order_mapping", OrderMapping())
     return summary.generate(trades, cost_model, **kwargs)
+
+
+def _capture_rows(summary, trades, cost_model, **kwargs):
+    """Run once with a probe report and return ``(base, local)`` rows.
+
+    The two lists the report tree is handed -- the same objects the reports
+    read.
+
+    The probe is injected *after* construction on purpose: it lives for one
+    run, the spec has already passed validation, and the name is in ``REPORTS``
+    when the tree looks it up.  A second ``Summary`` would lose the run state
+    (``_trading_days``, ``_missing_mode``) the caller's own ``get_daily_series``
+    reads, so the given instance is the one that runs.
+    """
+    from backtester.analysis.reports import REPORTS, BaseReport
+
+    captured = {}
+
+    class RowProbeReport(BaseReport):
+        def build(self, summary, trades, dataset, report_config,
+                  output_name):
+            captured["base"] = dataset.base
+            captured["local"] = dataset.local
+            return {output_name: pd.DataFrame([{"probe": True}])}
+
+    reports_spec = summary._reports_spec
+    REPORTS["row_probe"] = RowProbeReport
+    try:
+        summary._reports_spec = {**reports_spec, "row_probe": True}
+        _generate(summary, trades, cost_model, **kwargs)
+    finally:
+        summary._reports_spec = reports_spec
+        del REPORTS["row_probe"]
+    return captured["base"], captured["local"]
 
 
 def _cost_sources(entries):
@@ -298,6 +334,324 @@ class TestSummaryFiltering:
         assert df.iloc[0]["trade_id"] == "t1"
 
 
+class TestSummarySpecValidation:
+    """A mistyped spec fails at construction instead of shortening a workbook.
+
+    One test per rule.  The two acceptance cases matter as much as the
+    rejections: a validator that forgot either ``filter`` exemption would make
+    every filtered spec unusable.
+    """
+
+    def test_unknown_report_name_is_rejected(self):
+        with pytest.raises(ValueError, match="equity_curv"):
+            Summary({"reports": {"equity_curv": True}})
+
+    def test_unlabelled_metric_is_rejected(self):
+        for metric in ("sharpe", "max_drawdown"):
+            with pytest.raises(ValueError, match=metric):
+                Summary({"reports": {"metrics": {"include": [metric]}}})
+
+    def test_unknown_include_key_is_rejected(self):
+        with pytest.raises(ValueError, match="not_a_column"):
+            Summary({
+                "reports": {"trade_summary": {"include": ["not_a_column"]}},
+            })
+
+    def test_equity_curve_rejects_a_metrics_include_key(self):
+        with pytest.raises(ValueError, match="sharpe_gross"):
+            Summary({
+                "reports": {"equity_curve": {"include": ["sharpe_gross"]}},
+            })
+
+    def test_capital_is_valid_for_metrics_only(self):
+        Summary({"reports": {"metrics": {"include": ["capital"]}}})
+        with pytest.raises(ValueError, match="capital"):
+            Summary({
+                "reports": {"periodic_metrics": {"include": ["capital"]}},
+            })
+
+    def test_by_underlying_include_must_name_a_real_report(self):
+        with pytest.raises(ValueError, match="nosuch_report"):
+            Summary({
+                "reports": {
+                    "by_underlying": {"include": {"nosuch_report": True}},
+                },
+            })
+
+    def test_by_underlying_include_cannot_name_itself(self):
+        with pytest.raises(ValueError, match="by_underlying"):
+            Summary({
+                "reports": {
+                    "by_underlying": {"include": {"by_underlying": True}},
+                },
+            })
+
+    def test_by_underlying_sub_config_is_validated_recursively(self):
+        # The key check alone lets this through, and then ``metrics`` builds an
+        # empty ``label_include`` and emits no sheet.
+        with pytest.raises(ValueError, match="sharpe"):
+            Summary({
+                "reports": {
+                    "by_underlying": {
+                        "include": {"metrics": {"include": ["sharpe"]}},
+                    },
+                },
+            })
+
+    def test_bad_currency_is_rejected(self):
+        with pytest.raises(ValueError, match="currency"):
+            Summary({
+                "reports": {"by_underlying": {"currency": "usd"}},
+            })
+
+    def test_a_non_callable_filter_is_rejected(self):
+        with pytest.raises(ValueError, match="callable"):
+            Summary({
+                "reports": {"filter": "not callable", "trade_summary": True},
+            })
+
+    def test_a_non_callable_group_filter_is_rejected(self):
+        with pytest.raises(ValueError, match="callable"):
+            Summary({
+                "reports": {
+                    "grp": {
+                        "filter": 42,
+                        "reports": {"trade_summary": True},
+                    },
+                },
+            })
+
+    def test_a_root_filter_is_accepted(self):
+        Summary({
+            "reports": {"filter": lambda trade: True, "trade_summary": True},
+        })
+
+    def test_a_group_filter_alongside_a_report_is_accepted(self):
+        Summary({
+            "reports": {
+                "grp": {
+                    "filter": lambda trade: True,
+                    "reports": {"trade_summary": True, "metrics": True},
+                },
+            },
+        })
+
+    def test_a_group_without_a_filter_is_rejected(self):
+        with pytest.raises(ValueError, match="requires a 'filter'"):
+            Summary({
+                "reports": {
+                    "grp": {"reports": {"trade_summary": True}},
+                },
+            })
+
+    def test_a_group_with_a_none_filter_is_rejected(self):
+        with pytest.raises(ValueError, match="callable"):
+            Summary({
+                "reports": {
+                    "grp": {"filter": None, "reports": {"trade_summary": True}},
+                },
+            })
+
+    def test_a_group_reports_value_must_be_a_dict(self):
+        with pytest.raises(TypeError, match="must be a dict"):
+            Summary({
+                "reports": {
+                    "grp": {
+                        "filter": lambda trade: True,
+                        "reports": ["trade_summary"],
+                    },
+                },
+            })
+
+    def test_a_non_dict_report_config_is_rejected(self):
+        with pytest.raises(TypeError, match="trade_summary"):
+            Summary({"reports": {"trade_summary": "yes"}})
+
+    def test_a_valid_nested_spec_is_accepted(self):
+        Summary({
+            "reports": {
+                "equity_curve": {"include": ["gross", "net"]},
+                "metrics": {"include": ["sharpe_gross", "capital"]},
+                "periodic_metrics": {"include": ["max_drawdown_pct_net"]},
+                "hit_ratio": {"include": ["gross", "total_trades"]},
+                "drawdown_table": {"top_n": 3},
+                "by_underlying": {
+                    "currency": "both",
+                    "include": {"metrics": {"include": ["calmar_net"]}},
+                },
+            },
+        })
+
+    def test_a_report_with_no_schema_rejects_any_key(self):
+        from backtester.analysis.reports import REPORTS, BaseReport
+
+        class NoSchemaReport(BaseReport):
+            def build(self, summary, trades, dataset, report_config,
+                      output_name):
+                return {}
+
+        try:
+            REPORTS["no_schema"] = NoSchemaReport
+            with pytest.raises(ValueError, match="include"):
+                Summary({
+                    "reports": {"no_schema": {"include": ["anything"]}},
+                })
+        finally:
+            del REPORTS["no_schema"]
+
+    def test_every_declared_include_token_is_accepted(self):
+        """The cheap half of the duplication check.
+
+        ``config_schema["include"]`` is a hand-written second expression of the
+        strings ``build()`` branches on.  This pins the two together in the
+        direction that matters: a vocabulary that shrank below what ``build``
+        reads stops accepting a token the spec can legitimately name.
+        """
+        from backtester.analysis.reports import REPORTS
+        from backtester.analysis.reports._schema import Tokens
+
+        for name, report_cls in REPORTS.items():
+            validator = report_cls.config_schema.get("include")
+            if not isinstance(validator, Tokens):
+                continue
+            tokens = validator.tokens
+            if callable(tokens):
+                tokens = tokens()
+            for token in sorted(tokens):
+                Summary({"reports": {name: {"include": [token]}}})
+            if tokens:
+                outsider = "not_" + sorted(tokens)[0]
+                with pytest.raises(ValueError, match=outsider):
+                    Summary({"reports": {name: {"include": [outsider]}}})
+
+    def test_a_cyclic_include_mapping_is_rejected(self):
+        from backtester.analysis.reports import REPORTS, BaseReport
+        from backtester.analysis.reports._schema import SubReports
+
+        original = dict(REPORTS)
+
+        class ProbeA(BaseReport):
+            config_schema = {"include": SubReports()}
+
+            def build(self, summary, trades, dataset, report_config,
+                      output_name):
+                return {}
+
+        class ProbeB(BaseReport):
+            config_schema = {"include": SubReports()}
+
+            def build(self, summary, trades, dataset, report_config,
+                      output_name):
+                return {}
+
+        try:
+            REPORTS["probe_a"] = ProbeA
+            REPORTS["probe_b"] = ProbeB
+            with pytest.raises(
+                ValueError, match="probe_a -> probe_b -> probe_a"
+            ):
+                Summary({
+                    "reports": {
+                        "probe_a": {
+                            "include": {
+                                "probe_b": {"include": {"probe_a": True}},
+                            },
+                        },
+                    },
+                })
+        finally:
+            REPORTS.clear()
+            REPORTS.update(original)
+
+    def test_a_metric_registered_later_is_accepted(self):
+        from backtester import BaseMetricCalculator
+
+        original = dict(METRIC_CALCULATORS)
+
+        class DummyCalculator(BaseMetricCalculator):
+            def compute(self, summary, label, context, annualization):
+                return 0.0
+
+        try:
+            METRIC_CALCULATORS["dummy_metric"] = DummyCalculator()
+            # The vocabulary is computed on access, so it includes a metric
+            # registered after the class body ran.
+            Summary({
+                "reports": {"metrics": {"include": ["dummy_metric_gross"]}},
+            })
+        finally:
+            METRIC_CALCULATORS.clear()
+            METRIC_CALCULATORS.update(original)
+
+    def test_a_none_report_config_is_rejected(self):
+        with pytest.raises(TypeError, match="must be True or a dict"):
+            Summary({"reports": {"equity_curve": None}})
+
+    @pytest.mark.parametrize("report", ["equity_curve", "by_underlying"])
+    def test_a_none_include_is_rejected(self, report):
+        with pytest.raises(TypeError, match="include"):
+            Summary({"reports": {report: {"include": None}}})
+
+    def test_an_empty_token_include_is_rejected(self):
+        with pytest.raises(ValueError, match="at least one key"):
+            Summary({"reports": {"equity_curve": {"include": []}}})
+
+    def test_an_empty_mapping_include_is_rejected(self):
+        with pytest.raises(ValueError, match="at least one report"):
+            Summary({"reports": {"by_underlying": {"include": {}}}})
+
+    def test_an_unknown_config_key_is_rejected(self):
+        with pytest.raises(ValueError, match="includ"):
+            Summary({"reports": {"equity_curve": {"includ": ["gross"]}}})
+
+    def test_an_unknown_group_key_is_rejected(self):
+        with pytest.raises(ValueError, match="includ"):
+            Summary({
+                "reports": {
+                    "grp": {
+                        "filter": lambda trade: True,
+                        "includ": [],
+                        "reports": {"trade_summary": True},
+                    },
+                },
+            })
+
+    def test_an_unknown_spec_key_is_rejected(self):
+        with pytest.raises(ValueError, match="report"):
+            Summary({"report": {"equity_curve": True}})
+
+    def test_every_schema_entry_is_a_config_value(self):
+        from backtester.analysis.reports import REPORTS
+        from backtester.analysis.reports._schema import ConfigValue
+
+        for name, report_cls in REPORTS.items():
+            for key, validator in report_cls.config_schema.items():
+                assert isinstance(validator, ConfigValue), (name, key)
+
+
+class TestNormalizeConfig:
+    """The report name is required, and it is checked before the config.
+
+    This guard only runs on a config that reached a report by another path --
+    ``spec_validation`` already rejects the shape at construction -- so the
+    message is the reader's only clue to which report is wrong.  An unnamed
+    fallback would say "report config" and name nothing.
+    """
+
+    def test_the_report_name_cannot_be_omitted(self):
+        # No hand-written message: the signature raises, and it names both the
+        # function and the parameter.
+        with pytest.raises(TypeError, match="report"):
+            Summary.normalize_config(True)
+
+    @pytest.mark.parametrize("report", [None, ""])
+    def test_a_nameless_report_is_rejected(self, report):
+        # Rejected even though the config itself is valid: a name that names
+        # nothing is not a name.
+        with pytest.raises(ValueError, match="non-empty string"):
+            Summary.normalize_config(True, report)
+
+
 class TestSummaryMetrics:
     def test_metrics_generated(self):
         leg_id = "leg_001"
@@ -332,6 +686,61 @@ class TestSummaryMetrics:
         df = result["metrics"]
         assert "sharpe_gross" in df.columns
         assert "sharpe_net" not in df.columns
+
+    def test_default_metric_names_is_the_registry_with_pct_last(self):
+        """Tripwire: the default view pins declaration order and count.
+
+        A new ``_pct`` metric must update this deliberately rather than
+        silently landing at the end; everything before the final two is
+        un-scaled, and the last two are the ``_pct`` family in declaration
+        order.
+        """
+        names = default_metric_names()
+        assert set(names) == set(METRIC_CALCULATORS)
+        assert names[-2:] == ["return_pct", "max_drawdown_pct"]
+        assert not any(n.endswith("_pct") for n in names[:-2])
+
+    def test_an_unknown_metric_name_raises_before_anything_computes(self):
+        """The guard names what the caller asked for, not what survives capital.
+
+        ``None`` stand-ins are fine here **because nothing computes**: the
+        name check must run before the capital filter and before any
+        calculator touches a series.
+        """
+        with pytest.raises(ValueError, match="unknown metric name"):
+            compute_metrics_row(
+                None, None, None, 1_000_000.0, ["sharpe", "nope"], 252, None,
+                "gross",
+            )
+
+    def test_an_explicit_include_order_survives_to_the_columns(self):
+        """The report hands the user's order straight through; no sort returns.
+
+        The checksum cannot see this: the example only runs default paths, so
+        a re-added partition inside ``compute_metrics_row`` would reorder this
+        frame while every other gate stayed green.
+        """
+        trade, leg = _make_trade(
+            "t1", "2024-01-02", None,
+            "leg_001", [10.0, -5.0, 20.0, 15.0],
+        )
+
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        spec = {"reports": {"metrics": {"include": [
+            "max_drawdown_pct_gross", "sharpe_gross",
+        ]}}}
+        summary = Summary(spec)
+        result = _generate(
+            summary, [trade], cost_model,
+            trading_days=[
+                "2024-01-02", "2024-01-03", "2024-01-04",
+                "2024-01-05", "2024-01-06",
+            ],
+            capital=1000.0,
+        )
+
+        df = result["metrics"]
+        assert list(df.columns) == ["max_drawdown_pct_gross", "sharpe_gross"]
 
     def test_metric_calculators_do_not_mutate_the_context(self):
         """No calculator writes what another reads.
@@ -409,26 +818,140 @@ class TestSummaryPeriodicMetrics:
 
     def test_periodic_metrics_rejects_an_excluded_metric(self):
         """A config naming ``hit_ratio`` must raise, not produce a report
-        silently missing the column it asked for."""
+        silently missing the column it asked for.
+
+        Both spellings fail at the same door now, and both must fail: the
+        labelled one is a well-formed metric the report excludes, so its
+        declared vocabulary omits it; the bare one is not a metric name at all.
+        Either way the spec validator refuses it at construction -- ``build()``
+        keeps its own guard for a config that reached it by another path.
+        """
+        with pytest.raises(ValueError, match="hit_ratio"):
+            Summary(
+                {"reports": {"periodic_metrics": {"include": ["hit_ratio_gross"]}}}
+            )
+
+        with pytest.raises(ValueError, match="hit_ratio"):
+            Summary({"reports": {"periodic_metrics": {"include": ["hit_ratio"]}}})
+
+    def test_periodic_max_drawdown_keeps_the_periods_first_day(self):
+        """A losing period still reports its loss through the curve it hands over.
+
+        Guard, not a discriminator.  The fixture seeds the trade's first day
+        with ``0.0`` (``_make_trade`` prepends it), so the old rebase also
+        subtracted nothing and reported the same ``-5.0``.  The assertion that
+        actually separates old from new is
+        ``test_every_periods_cumulative_ends_at_the_periods_sum``; this one
+        fails only if the curve stops being the period's own cumulative.
+        """
         trade, leg = _make_trade(
-            "t1", "2024-01-02", None,
-            "leg_001", [10.0, -5.0, 20.0, -10.0, 5.0],
+            "t1", "2024-01-02", None, "leg_001", [-5.0, 1.0, 1.0],
         )
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         trading_days = [
             "2024-01-02", "2024-01-03", "2024-01-04",
-            "2024-01-05", "2024-01-06", "2024-01-07",
+            "2024-01-05", "2024-01-08", "2024-01-09",
+        ]
+        summary = Summary({
+            "reports": {
+                "periodic_metrics": {
+                    "timeframe": "yearly",
+                    "include": [
+                        "return_gross", "max_drawdown_gross", "calmar_gross",
+                    ],
+                },
+            },
+        })
+        result = _generate(
+            summary, [trade], cost_model, trading_days=trading_days,
+        )
+        df = result["periodic_metrics"]
+
+        assert df.loc["2024", "max_drawdown_gross"] == pytest.approx(-5.0)
+        assert df.loc["2024", "return_gross"] == pytest.approx(-3.0)
+        # Calmar is the numerator over that same drawdown: -3 / 6 days * 252
+        # over 5, i.e. the daily mean annualized and divided by |max_dd|.
+        daily_mean = sum([0.0, -5.0, 1.0, 1.0, 0.0, 0.0]) / 6
+        expected_calmar = daily_mean * 252 / 5.0
+        assert df.loc["2024", "calmar_gross"] == pytest.approx(expected_calmar)
+
+    def test_every_periods_cumulative_ends_at_the_periods_sum(
+        self, monkeypatch
+    ):
+        """``period_cum.iloc[-1] == daily_period.sum()``, for every period.
+
+        This is the assertion that discriminates: returns come from
+        ``daily_period`` and were already right, so a sum-of-returns check
+        passes on the broken code.  The cumulative handed to the calculators
+        is observed directly, one row at a time, on a two-period fixture --
+        the second period starts on a non-zero day, which is exactly where a
+        curve rebased on its own first element stops ending at the sum.
+        """
+        from backtester.analysis.reports import periodic_metrics as pm
+
+        trade, leg = _make_trade(
+            "t1", "2023-12-27", None, "leg_001", [1.0, -5.0, 1.0, 1.0, 2.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        trading_days = [
+            "2023-12-27", "2023-12-28", "2023-12-29",
+            "2024-01-02", "2024-01-03", "2024-01-04",
         ]
 
-        # Both the labelled and the unlabelled form name the same metric.
-        for include in (["hit_ratio_gross"], ["hit_ratio"]):
-            summary = Summary(
-                {"reports": {"periodic_metrics": {"include": include}}}
-            )
-            with pytest.raises(ValueError, match="hit_ratio"):
-                _generate(
-                    summary, [trade], cost_model, trading_days=trading_days,
-                )
+        calls = []
+        real = pm.compute_metrics_row
+
+        def spy(daily, cumulative, *args, **kwargs):
+            calls.append((daily, cumulative))
+            return real(daily, cumulative, *args, **kwargs)
+
+        monkeypatch.setattr(pm, "compute_metrics_row", spy)
+
+        summary = Summary(
+            {"reports": {"periodic_metrics": {"timeframe": "yearly"}}}
+        )
+        _generate(summary, [trade], cost_model, trading_days=trading_days)
+
+        # Two periods plus the total row, once per P&L label.
+        assert len(calls) == 6
+        for daily, cumulative in calls:
+            assert list(cumulative.index) == list(daily.index)
+            assert cumulative.iloc[-1] == pytest.approx(daily.sum())
+            assert cumulative.iloc[0] == pytest.approx(daily.iloc[0])
+
+    def test_default_column_order_keeps_pct_after_its_twin(self):
+        """The default periodic frame is un-scaled first, ``_pct`` second.
+
+        ``periodic_metrics`` passes a *list* on its default path, so the
+        presentation sort cannot be keyed off ``include is None``: a bad key
+        reorders the sheet while the suite stays green.  Needs ``capital``,
+        because the ``_pct`` metrics are dropped without it.
+        """
+        trade, leg = _make_trade(
+            "t1", "2024-01-02", None, "leg_001", [10.0, -5.0, 20.0],
+        )
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        trading_days = [
+            "2024-01-02", "2024-01-03", "2024-01-04",
+            "2024-01-05", "2024-01-08", "2024-01-09",
+        ]
+        summary = Summary(
+            {"reports": {"periodic_metrics": {"timeframe": "yearly"}}}
+        )
+        result = _generate(
+            summary, [trade], cost_model, trading_days=trading_days,
+            capital=1000.0,
+        )
+        columns = list(result["periodic_metrics"].columns)
+
+        assert "max_drawdown_pct_gross" in columns
+        assert "return_pct_gross" in columns
+        assert columns.index("max_drawdown_gross") < columns.index(
+            "max_drawdown_pct_gross"
+        )
+        assert columns.index("return_gross") < columns.index(
+            "return_pct_gross"
+        )
 
 
 class TestSummaryDrawdownTable:
@@ -514,7 +1037,7 @@ class TestSummaryRegistryExtensibility:
 
             class DummyReport(BaseReport):
                 def build(self, summary, trades, dataset, report_config,
-                          output_name, fx_series):
+                          output_name):
                     return {output_name: pd.DataFrame([{"dummy": 42}])}
 
             REPORTS["dummy_report"] = DummyReport
@@ -537,6 +1060,58 @@ class TestSummaryRegistryExtensibility:
             METRIC_CALCULATORS.update(original_calcs)
             REPORTS.clear()
             REPORTS.update(original_reports)
+
+    def test_a_newly_registered_report_joins_the_fan_out(self):
+        """Registration is the only act needed; no second list to update."""
+        from backtester.analysis.reports import REPORTS, BaseReport
+
+        original_reports = dict(REPORTS)
+
+        class ProbeReport(BaseReport):
+            def build(self, summary, trades, dataset, report_config,
+                      output_name):
+                return {output_name: pd.DataFrame([{"probe": 1}])}
+
+        try:
+            REPORTS["probe_report"] = ProbeReport
+            t1, _ = _make_trade(
+                "t1", "2024-01-02", None, "leg_001", [10.0, 5.0],
+            )
+            t2, _ = _make_trade(
+                "t2", "2024-01-02", None, "leg_002", [5.0, 10.0],
+            )
+            cost_model = CostModel(
+                {("equity", "spot"): EquityCostCalculator(bps=2.0)}
+            )
+            summary = Summary({"reports": {"by_underlying": True}})
+            result = _generate(
+                summary, [t1, t2], cost_model,
+                trading_days=["2024-01-02", "2024-01-03", "2024-01-04"],
+            )
+            assert "SPY_probe_report" in result
+            assert result["SPY_probe_report"].iloc[0]["probe"] == 1
+        finally:
+            REPORTS.clear()
+            REPORTS.update(original_reports)
+
+    def test_by_underlying_does_not_fan_out_to_itself(self):
+        """Self-exclusion is the recursion guard; assert it directly."""
+        t1, _ = _make_trade(
+            "t1", "2024-01-02", None, "leg_001", [10.0, 5.0],
+        )
+        t2, _ = _make_trade(
+            "t2", "2024-01-02", None, "leg_002", [5.0, 10.0],
+        )
+        cost_model = CostModel(
+            {("equity", "spot"): EquityCostCalculator(bps=2.0)}
+        )
+        summary = Summary({"reports": {"by_underlying": True}})
+        result = _generate(
+            summary, [t1, t2], cost_model,
+            trading_days=["2024-01-02", "2024-01-03", "2024-01-04"],
+        )
+        assert not any("by_underlying" in key for key in result)
+        assert "SPY_equity_curve" in result
 
 
 class _FakeFxProvider:
@@ -606,51 +1181,78 @@ def _make_multi_structure_trade(specs, trade_id="t1", entry_date="2024-01-02"):
 
 
 class TestSummaryReportDispatch:
+    """What the report boundary carries, in each place a report is built.
+
+    The per-class flag is gone: the factor rides the dataset, so the contract
+    is observable on the ``StructureDataset`` a report is handed rather than on
+    an attribute of the class that receives it.
+    """
+
     TRADING_DAYS = [
         "2024-01-02", "2024-01-03", "2024-01-04",
     ]
 
-    def test_local_currency_report_receives_local_data_and_fx(
-        self, monkeypatch,
-    ):
+    def test_dataset_carries_the_factor_the_conversion_used(self, monkeypatch):
         from backtester.analysis.reports import REPORTS, BaseReport
 
-        captured = {}
+        seen = []
 
-        class LocalCurrencyReport(BaseReport):
-            requires_local_currency = True
-
+        class DatasetProbeReport(BaseReport):
             def build(self, summary, trades, dataset, report_config,
-                      output_name, fx_series):
-                captured["structure_data"] = dataset.local
-                captured["fx_series"] = fx_series
-                return {output_name: pd.DataFrame([{"dummy": 42}])}
+                      output_name):
+                seen.append(dataset)
+                return {output_name: pd.DataFrame([{"probe": 1}])}
 
-        monkeypatch.setitem(
-            REPORTS, "local_currency_report", LocalCurrencyReport,
-        )
+        monkeypatch.setitem(REPORTS, "dataset_probe", DatasetProbeReport)
 
         factor = pd.Series(
             [1.10, 1.12, 1.14], index=self.TRADING_DAYS, dtype=float,
         )
-        trade, leg = _make_trade_currency(
+        trade, _ = _make_trade_currency(
             "t1", "2024-01-02", None, "leg_1", [10.0, 5.0],
         )
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
-        summary = Summary({"reports": {"local_currency_report": True}})
-        result = _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        summary = Summary({
+            "reports": {
+                "dataset_probe": True,
+                "by_underlying": {
+                    "currency": "both",
+                    "include": {"dataset_probe": {}},
+                },
+            },
+        })
+        _generate(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
 
-        assert "local_currency_report" in result
-        assert captured["fx_series"] is summary._aligned_fx_factors
-        assert list(captured["fx_series"]) == ["fx_EURUSD"]
-        assert captured["fx_series"]["fx_EURUSD"].tolist() == pytest.approx(
-            [1.10, 1.12, 1.14]
+        # One leaf at the top level, then the same probe built twice by
+        # ``by_underlying``: base pass first, local pass second.
+        top, base_pass, local_pass = seen
+
+        # A top-level report's rows were not converted on its behalf: only the
+        # code that knows which view it is building sets the factor.
+        assert top.fx is None
+
+        # The base pass carries the pair its group was converted with -- the
+        # provider's series, gap-intact.
+        assert base_pass.fx is not None
+        assert base_pass.fx.pair_key == "fx_EURUSD"
+        assert base_pass.fx.factor.tolist() == pytest.approx([1.10, 1.12, 1.14])
+
+        # The invariant behind "local sheets never carry fx columns", which
+        # ``equity_curve``'s output alone cannot show: the local pass was never
+        # converted, so it has no factor to render.
+        assert local_pass.fx is None
+
+        # Both passes are scoped to the one underlying, so each holds that
+        # group's rows in both fields -- ``.base`` is not a currency claim.
+        for dataset in (base_pass, local_pass):
+            assert dataset.local is dataset.base
+        assert base_pass.base[0]["gross"].tolist() == pytest.approx(
+            [0.0, 11.2, 5.9]
         )
-        assert captured["structure_data"][0] is not summary._base_structure_data[0]
-        assert captured["structure_data"][0]["gross"].tolist() == pytest.approx(
+        assert local_pass.base[0]["gross"].tolist() == pytest.approx(
             [0.0, 10.0, 5.0]
         )
 
@@ -783,7 +1385,11 @@ class TestSummaryFXConversion:
         assert ec["gross"].tolist() == pytest.approx([0.0, 110.0, 166.5, 197.75])
         assert not ec["gross"].isna().any()
 
-    def test_missing_rate_nan_gap_unaggregated_mode(self):
+    def test_missing_rate_nan_gap_allow_partial_mode(self):
+        # FX-gap conversion at *structure* level: the row is read from what the
+        # report tree was handed, now that ``unaggregated`` is gone.  The
+        # missing-data mode was incidental -- the mask only ever applied in
+        # ``all_or_nothing``.
         factor = pd.Series(
             [1.10, float("nan"), 1.11, 1.13],
             index=self.TRADING_DAYS, dtype=float,
@@ -794,21 +1400,24 @@ class TestSummaryFXConversion:
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({
             "reports": {"trade_summary": True},
-            "missing_data_mode": "unaggregated",
+            "missing_data_mode": "allow_partial",
         })
-        result = _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        base, _ = _capture_rows(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        row = next(
+            d for d in base if d["structure_id"] == "s_t1"
+        )
+        daily = row["gross"]
         # Increments of the curve above: the gap day carries the rate and
         # contributes 100*1.10, so 2024-01-04 is 56.5 -- not the 166.5 the old
         # product-ffill produced, and no longer NaN.
-        assert daily.loc["2024-01-02", "s_t1"] == pytest.approx(0.0)
-        assert daily.loc["2024-01-03", "s_t1"] == pytest.approx(110.0)
-        assert daily.loc["2024-01-04", "s_t1"] == pytest.approx(56.5)
-        assert daily.loc["2024-01-05", "s_t1"] == pytest.approx(31.25)
-        assert not daily["s_t1"].isna().any()
+        assert daily.loc["2024-01-02"] == pytest.approx(0.0)
+        assert daily.loc["2024-01-03"] == pytest.approx(110.0)
+        assert daily.loc["2024-01-04"] == pytest.approx(56.5)
+        assert daily.loc["2024-01-05"] == pytest.approx(31.25)
+        assert not daily.isna().any()
 
     def test_terminal_rate_gap_keeps_the_last_day(self):
         # The motivating bug: an open trade whose last observations have no FX
@@ -823,11 +1432,11 @@ class TestSummaryFXConversion:
         )
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"trade_summary": True}})
-        _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        base, _ = _capture_rows(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        daily = summary.get_daily_series(base, "gross")
         # Carried at the last known rate 1.11: the final day converts at 1.11
         # and the total is 175 * 1.11.
         assert daily.loc["2024-01-04"] == pytest.approx(50.0 * 1.11)
@@ -852,11 +1461,11 @@ class TestSummaryFXConversion:
             "reports": {"trade_summary": True},
             "missing_data_mode": "all_or_nothing",
         })
-        _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        base, _ = _capture_rows(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        daily = summary.get_daily_series(base, "gross")
         assert daily.loc["2024-01-02"] == pytest.approx(0.0)
         assert daily.loc["2024-01-03"] == pytest.approx(100.0 * 1.11)
         assert daily.loc["2024-01-04"] == 0.0        # exactly, and not NaN
@@ -975,11 +1584,11 @@ class TestSummaryFXConversion:
         leg.risk_measures = {"delta": [10.0, 10.0, 10.0, 10.0]}
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"trade_summary": True}})
-        _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        base, _ = _capture_rows(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        ts = summary._base_structure_data[0]["delta_ts"]
+        ts = base[0]["delta_ts"]
         # Before this change the gap day was NaN here and then zero-filled by
         # get_daily_series under allow_partial -- a measured zero.
         assert ts.loc["2024-01-03"] == pytest.approx(10.0 * 1.10)
@@ -997,11 +1606,11 @@ class TestSummaryFXConversion:
         )
         cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         summary = Summary({"reports": {"trade_summary": True}})
-        _generate(summary, 
-            [trade], cost_model, trading_days=self.TRADING_DAYS,
+        base, _ = _capture_rows(
+            summary, [trade], cost_model, trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(factor),
         )
-        daily = summary.get_daily_series(summary._base_structure_data, "gross")
+        daily = summary.get_daily_series(base, "gross")
         assert daily.tolist() == pytest.approx([0.0, 111.0, 57.0, 29.75])
         assert daily.cumsum().iloc[-1] == pytest.approx(175.0 * 1.13)
 
@@ -1217,15 +1826,15 @@ class TestSummaryByUnderlyingIdentity:
             ("SXRT", "SXRT", "EUR", [10.0, 5.0], 30.0),
         ])
         summary = Summary({"reports": {"by_underlying": True}})
-        _generate(
+        base, _ = _capture_rows(
             summary, [trade], self._cost_model(),
             trading_days=self.TRADING_DAYS,
             base_currency="USD", fx_provider=_FakeFxProvider(self._factor()),
         )
         # Converted per structure, but the local currency label survives so a
         # spanning group remains detectable after conversion.
-        assert summary._base_structure_data[0]["underlying"] == "SXRT"
-        assert summary._base_structure_data[0]["currency"] == "EUR"
+        assert base[0]["underlying"] == "SXRT"
+        assert base[0]["currency"] == "EUR"
 
     def test_a_spanning_underlying_is_base_only(self):
         trade = _make_multi_structure_trade(self._specs_spanning())

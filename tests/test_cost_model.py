@@ -1,13 +1,13 @@
 import pandas as pd
 import pytest
 
+from backtester.pipeline.execution_log import ExecutionGroupLog
 from backtester import (
     BaseCostCalculator,
     ClassTicker,
     Contract,
     CostModel,
     EquityCostCalculator,
-    ExecutionGroupLog,
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
@@ -124,12 +124,26 @@ class TestCostModel:
         model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
         assert model.compute_costs((record,), mapping) == {}
 
-    def test_unknown_asset_class_skipped(self):
+    def test_missing_calculator_raises(self):
         order = _order("o1", "SPY", 100.0)
         record = _record(order, (_fill("SPY", 100.0, 450.0),))
         mapping = _mapping([("o1", "a1", "t1", "s1")])
         model = CostModel({("crypto", "spot"): EquityCostCalculator(bps=2.0)})
-        assert model.compute_costs((record,), mapping) == {}
+        # A missing calculator is a configuration error, not a sanctioned
+        # skip: it would make net == gross with nothing said.
+        with pytest.raises(ValueError, match="No cost calculator"):
+            model.compute_costs((record,), mapping)
+
+    def test_a_covering_calculator_still_produces_a_cost(self):
+        # The raise must not swallow the working path.
+        order = _order("o1", "SPY", 100.0)
+        record = _record(order, (_fill("SPY", 100.0, 450.0),))
+        mapping = _mapping([("o1", "a1", "t1", "s1")])
+        model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        result = model.compute_costs((record,), mapping)
+        assert result["s1"].iloc[0] == pytest.approx(
+            450.0 * 100.0 * 2.0 / 10000.0
+        )
 
     def test_same_day_aggregation_within_a_structure(self):
         o1 = _order("o1", "SPY", 100.0)
@@ -188,4 +202,7 @@ class TestCostModel:
         record = _record(order, (_fill("SPY", 100.0, 450.0),))
         mapping = _mapping([("o1", "a1", "t1", "s1")])
         model = CostModel({"equity": EquityCostCalculator(bps=2.0)})
-        assert model.compute_costs((record,), mapping) == {}
+        # A bare asset-class key is not the (asset_class, instrument) pair, so
+        # the pair is uncovered -- which is now a raise, not a skip.
+        with pytest.raises(ValueError, match="No cost calculator"):
+            model.compute_costs((record,), mapping)

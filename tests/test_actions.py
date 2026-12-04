@@ -1,6 +1,7 @@
 """Action schema, action-group log and position books."""
 
 import dataclasses
+import functools
 
 import pytest
 
@@ -12,23 +13,27 @@ from backtester import (
     ActionType,
     AggregationContext,
     ClassTicker,
+    Contract,
     ContractSpec,
-    ExecutionGroupLog,
     ExecutionOutcome,
     Holding,
     LegSnapshot,
     LegSpec,
+    LegState,
     PositionBook,
-    PROVENANCE_CONSTANTS,
-    PROVENANCE_ROLL_RULE,
     PROVENANCE_SIGNAL,
     Side,
+    StrategyStructure,
     StructureSnapshot,
     StructureSpec,
     Ticker,
+    Trade,
     TradeSnapshot,
     TradeSpec,
 )
+from backtester.book.position_book import build_position_book
+from backtester.pipeline.synthesis import Synthesis, SynthesisRule
+from backtester.pipeline.execution_log import ExecutionGroupLog
 
 
 def _spec(ticker="SPY", **kwargs):
@@ -49,9 +54,8 @@ def _action(**kwargs):
     return Action(**kwargs)
 
 
-def _group(actions, *, provenance=PROVENANCE_SIGNAL):
+def _group(actions):
     return ActionGroup(
-        provenance=provenance,
         actions=tuple(actions),
     )
 
@@ -63,10 +67,17 @@ def _unwind_group(structure_id=None, trade_id=None):
     )
 
 
+def _contract(ticker="SPY", asset_class="equity"):
+    return Contract(
+        class_ticker=ClassTicker(ticker),
+        ticker=Ticker(ticker),
+        asset_class=asset_class,
+    )
+
+
 def _snapshot_leg(ticker="SPY", size=100.0):
     return LegSnapshot(
-        ticker=ticker,
-        asset_class="equity",
+        contract=_contract(ticker),
         size=size,
         entry_price=100.0,
         current_price=105.0,
@@ -92,13 +103,19 @@ class TestActionTypeAndSide:
     def test_side_values(self):
         assert [s.value for s in Side] == ["LONG", "SHORT"]
 
-    def test_provenance_constants_cover_signal_and_reserved_rules(self):
-        assert PROVENANCE_SIGNAL in PROVENANCE_CONSTANTS
-        assert PROVENANCE_ROLL_RULE in PROVENANCE_CONSTANTS
-        assert {"signal", "scaling_rule"} <= PROVENANCE_CONSTANTS
+    def test_provenance_is_assigned_by_the_log(self):
+        # A signal owns neither the ids nor the provenance.
+        assert _group((_action(type=ActionType.UNWIND),)).provenance is None
 
-    def test_netting_is_not_a_provenance(self):
-        assert "netting_rule" not in PROVENANCE_CONSTANTS
+    @pytest.mark.parametrize(
+        "declared", [PROVENANCE_SIGNAL, "scaling_rule", "", 123]
+    )
+    def test_a_signal_that_declares_provenance_raises(self, declared):
+        with pytest.raises(ValueError, match="assigned by the log"):
+            ActionGroup(
+                provenance=declared,
+                actions=(_action(type=ActionType.UNWIND),),
+            )
 
 
 class TestContractSpec:
@@ -375,19 +392,11 @@ class TestActionGroup:
 
     def test_requires_at_least_one_action(self):
         with pytest.raises(ValueError, match="at least one Action"):
-            ActionGroup(provenance=PROVENANCE_SIGNAL, actions=())
-
-    def test_unknown_provenance_is_rejected(self):
-        with pytest.raises(ValueError, match="unknown provenance"):
-            ActionGroup(
-                provenance="made_up",
-                actions=(_action(type=ActionType.UNWIND),),
-            )
+            ActionGroup(actions=())
 
     def test_actions_must_hold_action_objects(self):
         with pytest.raises(TypeError, match="Action objects"):
             ActionGroup(
-                provenance=PROVENANCE_SIGNAL,
                 actions=({"type": "UNWIND"},),
             )
 
@@ -472,7 +481,9 @@ class TestActionGroupRecord:
 class TestActionGroupLogAppend:
     def test_append_stamps_id_and_emission_date(self):
         log = ActionGroupLog()
-        record = log.append(_unwind_group(), "2024-01-02")
+        record = log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
         assert len(record.action_group.action_group_id) == 32
         int(record.action_group.action_group_id, 16)
         assert record.action_group.emission_date == "2024-01-02"
@@ -488,7 +499,7 @@ class TestActionGroupLogAppend:
         with pytest.raises(
             ValueError, match="action_id is assigned by the log"
         ):
-            log.append(group, "2024-01-02")
+            log.append(group, "2024-01-02", provenance=PROVENANCE_SIGNAL)
 
     def test_append_many_preserves_order(self):
         log = ActionGroupLog()
@@ -503,6 +514,7 @@ class TestActionGroupLogAppend:
                 _unwind_group(),
             ],
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         assert [r.action_group.actions[0].type for r in records] == [
             ActionType.NEW,
@@ -513,26 +525,141 @@ class TestActionGroupLogAppend:
     def test_signal_assigned_id_is_rejected(self):
         log = ActionGroupLog()
         stamped = ActionGroup(
-            provenance=PROVENANCE_SIGNAL,
             actions=(_action(type=ActionType.UNWIND),),
             action_group_id="abc",
         )
         with pytest.raises(ValueError, match="assigned by the log"):
-            log.append(stamped, "2024-01-02")
+            log.append(stamped, "2024-01-02", provenance=PROVENANCE_SIGNAL)
 
     def test_signal_assigned_emission_date_is_rejected(self):
         log = ActionGroupLog()
         stamped = ActionGroup(
-            provenance=PROVENANCE_SIGNAL,
             actions=(_action(type=ActionType.UNWIND),),
             emission_date="2024-01-02",
         )
         with pytest.raises(ValueError, match="assigned by the log"):
-            log.append(stamped, "2024-01-03")
+            log.append(stamped, "2024-01-03", provenance=PROVENANCE_SIGNAL)
 
     def test_empty_emission_date_is_rejected(self):
         with pytest.raises(ValueError, match="emission_date"):
-            ActionGroupLog().append(_unwind_group(), "")
+            ActionGroupLog().append(
+                _unwind_group(), "", provenance=PROVENANCE_SIGNAL
+            )
+
+    def test_a_signal_emission_is_stamped_signal(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
+        assert record.action_group.provenance == PROVENANCE_SIGNAL
+
+    def test_an_emission_carries_the_emitters_name(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _unwind_group(), "2024-01-02", provenance="auto_unwind_rule"
+        )
+        assert record.action_group.provenance == "auto_unwind_rule"
+
+    def test_append_many_stamps_the_callers_name_throughout(self):
+        log = ActionGroupLog()
+        records = log.append_many(
+            [_unwind_group(), _unwind_group()],
+            "2024-01-02",
+            provenance="roll",
+        )
+        assert len(records) == 2
+        assert {r.action_group.provenance for r in records} == {"roll"}
+
+    @pytest.mark.parametrize("provenance", ["", None])
+    def test_a_missing_provenance_is_rejected(self, provenance):
+        """The log decides what may be written; empty is not an identity."""
+        with pytest.raises(
+            ValueError, match="provenance must be a non-empty string"
+        ):
+            ActionGroupLog().append(
+                _unwind_group(), "2024-01-02", provenance=provenance
+            )
+
+    def test_omitting_provenance_is_a_typing_error(self):
+        """No default: the caller states the emitter."""
+        with pytest.raises(TypeError):
+            ActionGroupLog().append(_unwind_group(), "2024-01-02")
+
+    def test_append_many_omitting_provenance_is_a_typing_error(self):
+        """The batch form states the emitter exactly as the single form does."""
+        with pytest.raises(TypeError):
+            ActionGroupLog().append_many([_unwind_group()], "2024-01-02")
+
+    def test_provenance_is_keyword_only(self):
+        """Two adjacent ``str`` parameters must not be positionally swappable."""
+        with pytest.raises(TypeError):
+            ActionGroupLog().append(
+                _unwind_group(), "2024-01-02", PROVENANCE_SIGNAL
+            )
+        with pytest.raises(TypeError):
+            ActionGroupLog().append_many(
+                [_unwind_group()], "2024-01-02", PROVENANCE_SIGNAL
+            )
+
+
+class TestSynthesisRuleNames:
+    """The provenance label identifies exactly one emitter."""
+
+    def test_two_rules_with_the_same_name_are_rejected(self):
+        def auto_unwind(records, ctx):
+            return []
+
+        def also_auto_unwind(records, ctx):
+            return []
+
+        first = SynthesisRule("auto_unwind", auto_unwind)
+        second = SynthesisRule("auto_unwind", also_auto_unwind)
+        with pytest.raises(ValueError, match="distinct"):
+            Synthesis((first, second))
+
+    def test_distinct_names_are_accepted(self):
+        def one(records, ctx):
+            return []
+
+        def two(records, ctx):
+            return []
+
+        rules = (SynthesisRule("one", one), SynthesisRule("two", two))
+        assert len(Synthesis(rules)._rules) == 2
+
+    def test_a_rule_declaring_signal_is_rejected(self):
+        """The signal's own label is not available to a rule."""
+
+        def signal(records, ctx):
+            return []
+
+        with pytest.raises(ValueError, match="is reserved") as exc:
+            SynthesisRule(PROVENANCE_SIGNAL, signal)
+        assert repr(signal) in str(exc.value)
+
+    def test_a_partial_is_legal_under_a_declared_name(self):
+        """A partial's wrapped name is never consulted, so it needs a name."""
+
+        def roll(records, ctx, *, days):
+            return [_unwind_group()]
+
+        rule = SynthesisRule("roll_5d", functools.partial(roll, days=5))
+        log = ActionGroupLog()
+        seeded = log.append_many(
+            [_unwind_group()], "2024-01-08", provenance=PROVENANCE_SIGNAL
+        )
+        ctx = AggregationContext(
+            date="2024-01-08",
+            action_group_log=log,
+            execution_log=None,
+            position_book=PositionBook(),
+            calendar=None,
+            config=None,
+        )
+
+        out = Synthesis((rule,)).run(seeded, ctx)
+
+        assert out[-1].action_group.provenance == "roll_5d"
 
 
 class TestActionGroupLogLookups:
@@ -540,13 +667,20 @@ class TestActionGroupLogLookups:
 
     def _log(self):
         log = ActionGroupLog()
-        log.append(_unwind_group(), "2024-01-02")
+        log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
         log.append(
             _unwind_group(structure_id="S1", trade_id="T1"),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
-        log.append(_unwind_group(), "2024-01-03")
-        log.append(_unwind_group(), "2024-01-04")
+        log.append(
+            _unwind_group(), "2024-01-03", provenance=PROVENANCE_SIGNAL
+        )
+        log.append(
+            _unwind_group(), "2024-01-04", provenance=PROVENANCE_SIGNAL
+        )
         return log
 
     def test_by_structure(self):
@@ -558,7 +692,9 @@ class TestActionGroupLogLookups:
     def test_by_structure_ignores_a_creation_group_until_it_is_finalized(self):
         log = ActionGroupLog()
         log.append(
-            _unwind_group(structure_id="S1", trade_id="T1"), "2024-01-02"
+            _unwind_group(structure_id="S1", trade_id="T1"),
+            "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         # A creation group names no structure, so an unfinalized one is
         # reachable by action_group_id only.
@@ -570,6 +706,7 @@ class TestActionGroupLogLookups:
                 ),)
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         assert len(log.by_structure("S1")) == 1
         assert log.by_structure("new") == ()
@@ -584,6 +721,7 @@ class TestActionGroupLogLookups:
                 ),)
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         # No action names the structure; the fill map is the only way in.
         record.finalize(
@@ -600,15 +738,21 @@ class TestActionGroupLogLookups:
                 (_action(type=ActionType.UNWIND, trade_id="T1"),)
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
-        log.append(_unwind_group(), "2024-01-02")  # unwind-all, no trade index
+        # unwind-all, no trade index
+        log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
         assert len(log.by_trade("T1")) == 1
         assert log.by_trade("T9") == ()
 
     def test_by_trade_on_an_unfinalized_record_uses_the_addressed_trade(self):
         log = ActionGroupLog()
         record = log.append(
-            _unwind_group(structure_id="S1", trade_id="T1"), "2024-01-02"
+            _unwind_group(structure_id="S1", trade_id="T1"),
+            "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         assert log.by_trade("T1") == (record,)
         assert log.by_trade("T9") == ()
@@ -623,6 +767,7 @@ class TestActionGroupLogLookups:
                 )
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         record.finalize(ExecutionOutcome.BLOCKED, {})
         # A blocked group contributes no committed trade, yet its actions
@@ -642,6 +787,7 @@ class TestActionGroupLogLookups:
                 ),)
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         # No action names the trade; the fill map is the only way in.
         record.finalize(
@@ -658,6 +804,7 @@ class TestActionGroupLogLookups:
                           structure_id="S1", size=5),)
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         record.finalize(
             ExecutionOutcome.FILLED,
@@ -680,6 +827,7 @@ class TestActionGroupLogLookups:
                 )
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         assert log.by_structure("S1") == (record,)
         # A group naming two different structures answers under both.
@@ -693,6 +841,7 @@ class TestActionGroupLogLookups:
                 )
             ),
             "2024-01-02",
+            provenance=PROVENANCE_SIGNAL,
         )
         assert len(log.by_structure("S2")) == 1
         assert len(log.by_structure("S3")) == 1
@@ -721,7 +870,9 @@ class TestActionGroupLogLookups:
     def test_records_are_append_only(self):
         log = self._log()
         before = list(log.records)
-        log.append(_unwind_group(), "2024-01-05")
+        log.append(
+            _unwind_group(), "2024-01-05", provenance=PROVENANCE_SIGNAL
+        )
         assert list(log.records)[: len(before)] == before
 
 
@@ -781,8 +932,7 @@ class TestPositionBook:
         """A ticker is not a key: one structure can hold it twice."""
         first = _snapshot_leg("SPY", 100.0)
         second = LegSnapshot(
-            ticker="SPY",
-            asset_class="equity",
+            contract=_contract("SPY"),
             size=-40.0,
             entry_price=100.0,
             current_price=105.0,
@@ -844,3 +994,71 @@ class TestPositionBook:
         book = PositionBook()
         assert book.date is None
         assert book.trades == ()
+
+    def test_snapshot_copies_the_pnl_series_and_derives_identity(self):
+        """The two properties the required-contract change relies on."""
+        contract = _contract("SPY")
+        leg_state = LegState(
+            contract=contract,
+            leg_id="L1",
+            current_price=105.0,
+            current_size=100.0,
+            entry_price=100.0,
+            daily_total_pnl=[1.0, 2.0, 3.0],
+        )
+        structure = StrategyStructure(structure_id="S1", legs=[leg_state])
+        trade = Trade(trade_id="T1")
+        trade.add_structure(structure, "2024-01-02")
+
+        snapshot = (
+            build_position_book([trade], "2024-01-05").trades[0]
+            .structures[0].legs[0]
+        )
+
+        assert snapshot.daily_total_pnl == (1.0, 2.0, 3.0)
+        assert snapshot.ticker == contract.ticker.value
+        assert snapshot.asset_class == contract.asset_class
+
+        # A later append on the live leg must not reach the snapshot.
+        leg_state.daily_total_pnl.append(4.0)
+        assert snapshot.daily_total_pnl == (1.0, 2.0, 3.0)
+
+
+class TestActionGroupLogSealing:
+    """A finished run's log is write-once."""
+
+    def test_append_after_freeze_raises(self):
+        log = ActionGroupLog()
+        log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
+        log.freeze()
+        with pytest.raises(RuntimeError, match="is sealed"):
+            log.append(
+                _unwind_group(), "2024-01-03", provenance=PROVENANCE_SIGNAL
+            )
+        assert len(log) == 1
+
+    def test_freeze_twice_is_a_no_op(self):
+        log = ActionGroupLog()
+        log.freeze()
+        log.freeze()
+        with pytest.raises(RuntimeError, match="is sealed"):
+            log.append(
+                _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+            )
+
+    def test_freezing_an_empty_log_is_legal(self):
+        # Cold start rebuilds from restored records and then seals.
+        log = ActionGroupLog()
+        log.freeze()
+        assert len(log) == 0
+
+    def test_reads_still_work_after_freeze(self):
+        log = ActionGroupLog()
+        record = log.append(
+            _unwind_group(), "2024-01-02", provenance=PROVENANCE_SIGNAL
+        )
+        log.freeze()
+        assert log.records == (record,)
+        assert log.record_for(record.action_group.action_group_id) is record

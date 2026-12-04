@@ -322,15 +322,6 @@ def _unwind_order_for_structure(
 # --- leg deltas ---------------------------------------------------------
 
 
-def _snapshot_contract(leg):
-    """A T-1 snapshot leg's contract; TARGET contracts are already complete."""
-    if leg.contract is None:
-        raise ValueError(
-            f"T-1 leg snapshot {leg.leg_id!r} has no resolved contract"
-        )
-    return leg.contract
-
-
 def _delta_legs(structure, q: float, *, unwind: bool) -> tuple[OrderLeg, ...]:
     """Per-leg order legs for a proportional modification.
 
@@ -357,7 +348,7 @@ def _delta_legs(structure, q: float, *, unwind: bool) -> tuple[OrderLeg, ...]:
             OrderLeg(
                 side=OrderSide.BUY if delta > 0 else OrderSide.SELL,
                 quantity=abs(delta),
-                contract=_snapshot_contract(leg),
+                contract=leg.contract,
             )
         )
     return tuple(legs)
@@ -376,7 +367,7 @@ def _full_close_legs(structure) -> tuple[OrderLeg, ...]:
             OrderLeg(
                 side=OrderSide.SELL if leg.size > 0 else OrderSide.BUY,
                 quantity=abs(leg.size),
-                contract=_snapshot_contract(leg),
+                contract=leg.contract,
             )
         )
     return tuple(legs)

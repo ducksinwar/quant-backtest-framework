@@ -140,40 +140,57 @@ METRIC_CALCULATORS: dict[str, BaseMetricCalculator] = {
 }
 
 
+def default_metric_names() -> list[str]:
+    """The registry's default view: every metric, the ``_pct`` family last.
+
+    A report may hand :func:`compute_metrics_row` any order it likes; this is
+    the one it uses when the spec did not ask for a specific order.  It is a
+    function rather than module state because the registry is also the natural
+    home for "what exists", and both reports need the same answer.
+    """
+    return sorted(METRIC_CALCULATORS, key=lambda name: name.endswith("_pct"))
+
+
 def compute_metrics_row(
     daily,
     cumulative,
     totals,
     capital,
-    include,
+    names,
     annualization,
     summary,
     label,
 ) -> dict[str, float]:
-    """One row of metrics, keyed by base metric name (no P&L label).
+    """One row of metrics, keyed by base metric name, in the order given.
+
+    ``names`` is the caller's resolved column order; this function applies no
+    ordering of its own.  Insertion order here *is* column order -- the callers
+    read this dict in order and hand a one-row frame to ``pd.DataFrame``.
+
+    Ordering is the only thing delegated.  Capital eligibility is still decided
+    here, because every caller would otherwise have to duplicate
+    ``CAPITAL_DEPENDENT_METRICS``.
 
     ``context`` is **read-only for every calculator**: it carries the three
     series a metric may need (``daily`` / ``cumulative`` / ``totals``) and
     nothing else.  No calculator writes a value another one reads, so the order
-    of ``include`` cannot change a result -- each computes what it needs from
-    the series, including its own drawdown.
+    of ``names`` cannot change a result -- each computes what it needs from the
+    series, including its own drawdown.
     """
-    if include is None:
-        names = [n for n in METRIC_CALCULATORS]
-    else:
-        names = list(include)
+    names = list(names)
+    unknown = [name for name in names if name not in METRIC_CALCULATORS]
+    if unknown:
+        raise ValueError(
+            f"unknown metric name(s) {unknown!r} requested for the {label!r} row"
+        )
     if capital is None or capital == 0:
-        names = [n for n in names if n not in CAPITAL_DEPENDENT_METRICS]
-    # Presentation order, not a dependency order: the ``_pct`` family sorts
-    # after its un-scaled twin so a report's columns read ``max_drawdown`` then
-    # ``max_drawdown_pct``.  Insertion order here *is* column order -- the
-    # callers build ``metrics[f"{base_name}_{label}"]`` from this dict in order
-    # and hand a one-row frame to ``pd.DataFrame`` -- so the sort stays.
-    names = sorted(names, key=lambda m: m.endswith("_pct"))
+        names = [
+            name for name in names if name not in CAPITAL_DEPENDENT_METRICS
+        ]
     context = {"daily": daily, "cumulative": cumulative, "totals": totals}
     results = {}
     for base_name in names:
-        calc = METRIC_CALCULATORS.get(base_name)
-        if calc is not None:
-            results[base_name] = calc.compute(summary, label, context, annualization)
+        results[base_name] = METRIC_CALCULATORS[base_name].compute(
+            summary, label, context, annualization
+        )
     return results

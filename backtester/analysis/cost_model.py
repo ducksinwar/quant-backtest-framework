@@ -46,7 +46,21 @@ class CostModel:
         records: tuple,
         mapping: OrderMapping,
     ) -> dict[str, pd.Series]:
-        """Aggregate filled-order costs into per-structure daily series."""
+        """Aggregate filled-order costs into per-structure daily series.
+
+        Every filled order's ``(asset_class, instrument)`` must have a
+        calculator; the first uncovered pair raises ``ValueError``.  §3.13
+        sanctions a partial costing, but a missing calculator is not a partial
+        costing -- it makes ``net == gross`` and the workbook shows no sign of
+        it, so the report cannot be read honestly.  This is a configuration
+        error, the same class as an unknown instrument with no pricer, which
+        ``engine/pnl.py`` already raises for.  A calculator returning ``0.0`` is
+        the explicit way to say an instrument is free.
+
+        ``CostModel(...)`` not being configured at all stays legal: "no cost
+        model" is a different statement from "a configured model that does not
+        cover this pair".
+        """
         structure_costs: dict[str, dict[str, float]] = {}
 
         for record in records:
@@ -59,7 +73,12 @@ class CostModel:
                 instrument = order.legs[0].contract.instrument
                 calculator = self._calculators.get((asset_class, instrument))
                 if calculator is None:
-                    continue
+                    raise ValueError(
+                        f"No cost calculator for (asset_class={asset_class!r}, "
+                        f"instrument={instrument!r}); register one for this "
+                        f"pair.  A calculator that returns 0.0 is the explicit "
+                        f"way to say the instrument is free."
+                    )
                 fills = record.fills.get(order.order_id, ())
                 if not fills:
                     continue

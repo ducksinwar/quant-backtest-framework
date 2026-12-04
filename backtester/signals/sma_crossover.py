@@ -6,7 +6,6 @@ from backtester.pipeline.actions import (
     ActionType,
     ContractSpec,
     LegSpec,
-    PROVENANCE_SIGNAL,
     Side,
     StructureSpec,
     TradeSpec,
@@ -122,7 +121,6 @@ class SMACrossoverSignal(BaseSignal):
                 return None
             return ActionGroup(
                 action_group_id=None,
-                provenance=PROVENANCE_SIGNAL,
                 actions=(
                     Action(
                         type=ActionType.NEW,
@@ -163,7 +161,6 @@ class SMACrossoverSignal(BaseSignal):
             # converter never has to resolve the trade from the book.
             return ActionGroup(
                 action_group_id=None,
-                provenance=PROVENANCE_SIGNAL,
                 actions=(
                     Action(
                         type=ActionType.UNWIND,

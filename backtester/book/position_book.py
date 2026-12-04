@@ -27,24 +27,46 @@ from backtester.book.trade import Trade
 from backtester.market.contract import Contract
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LegSnapshot:
-    ticker: str
-    asset_class: str
+    """One leg as the T-1 book shows it.
+
+    ``kw_only=True`` for two reasons: it matches :class:`Contract`, and it makes
+    a field insertion or removal invisible to callers -- a positional ninth
+    argument could otherwise bind to a different field than intended, silently,
+    because dataclasses do not type-check arguments.
+
+    ``contract`` is the leg's resolved identity and its only copy: ``ticker``
+    and ``asset_class`` are read-only views of it, so no two fields can
+    disagree.
+    """
+
+    contract: Contract
     size: float
     entry_price: float
     current_price: float
     leg_id: str = ""
-    daily_total_pnl: tuple[float, ...] = ()
-    component_pnls: dict = field(default_factory=dict)
     risk_measures: dict = field(default_factory=dict)
-    #: The leg's resolved identity, copied from ``LegState.contract``.  Optional
-    #: so hand-built snapshot fixtures need not construct a ``Contract``;
-    #: conversion asserts it is present for TARGET orders.
-    contract: Contract | None = None
+    #: A copy of the leg's daily P&L series, taken when the book is built.  Kept
+    #: because the snapshot is the signal-facing read model and a trailing-stop
+    #: rule needs the series; appending to the live leg afterwards must not
+    #: change it.
+    daily_total_pnl: tuple[float, ...] = ()
+    #: Stays empty until the decomposition path lands (design_notes §3.12) --
+    #: the same scaffolding convention as ``AssetClassConfig.pnl_calculator``.
+    component_pnls: dict = field(default_factory=dict)
     #: Operational labels copied verbatim from ``LegState.tags``, duplicates
     #: included: this is live state, not a deduped analysis bag.
     tags: tuple[str, ...] = ()
+
+    @property
+    def ticker(self) -> str:
+        """The instrument symbol, from ``contract`` -- the only copy of identity."""
+        return self.contract.ticker.value
+
+    @property
+    def asset_class(self) -> str:
+        return self.contract.asset_class
 
 
 @dataclass(frozen=True)
@@ -144,15 +166,13 @@ def build_position_book(active_trades: list[Trade], date: str) -> PositionBook:
             leg_snapshots = []
             for leg_state in structure.legs:
                 leg_snap = LegSnapshot(
-                    ticker=leg_state.contract.ticker.value,
-                    asset_class=leg_state.contract.asset_class,
                     size=leg_state.current_size,
                     entry_price=leg_state.entry_price,
                     current_price=leg_state.current_price,
                     leg_id=leg_state.leg_id,
-                    daily_total_pnl=tuple(leg_state.daily_total_pnl),
                     risk_measures=_snapshot_risk_measures(leg_state),
                     contract=leg_state.contract,
+                    daily_total_pnl=tuple(leg_state.daily_total_pnl),
                     tags=_tag_tuple(leg_state.tags),
                 )
                 leg_snapshots.append(leg_snap)

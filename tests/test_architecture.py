@@ -11,10 +11,22 @@ and no single ``market`` module owns it, so it stays where the action schema
 lives.  Nothing else inside the package imports ``pricers/``, so the edge
 exists only because of where the directory sits.
 
+The scan covers **module bodies, class bodies and function/method bodies**
+(``try`` and ``with`` blocks included), so a deferred import inside a method --
+the idiom used to break an import cycle -- is an edge like any other.  The one
+deferred intra-package import in the tree,
+``analysis.reports.by_underlying -> backtester.analysis.reports``, is
+same-layer and therefore not upward.
+
 Type-only imports are invisible here on purpose: they are erased at runtime
 and a ``TYPE_CHECKING`` block cannot create a cycle.  ``pipeline/actions.py``
 annotates a ``BacktestConfig`` that way, which would otherwise read as a
 ``pipeline -> engine`` edge.
+
+What a static import scan **cannot** see, and therefore does not police:
+``importlib.import_module("backtester.…")``, a string target handed to
+``monkeypatch.setattr``, and ``__import__``.  A layer violation hidden behind
+one of those is invisible here by construction, not by omission.
 """
 
 import ast
@@ -29,6 +41,16 @@ LAYERS = ("market", "book", "pipeline", "signals", "engine", "analysis")
 PRICER_EXCEPTION = (
     "backtester.market.pricers.base_pricer",
     "backtester.pipeline.actions",
+)
+
+#: Node types whose bodies are walked: a nested body is still the same module.
+_BODY_NODES = (
+    ast.ClassDef,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.Try,
+    ast.With,
+    ast.AsyncWith,
 )
 
 ROOT = Path(backtester.__file__).resolve().parent
@@ -49,7 +71,12 @@ def _rank(module: str) -> str | None:
 
 
 def _imports(path: Path) -> list[str]:
-    """Module-level intra-package imports, ``TYPE_CHECKING`` blocks excluded."""
+    """Intra-package imports, ``TYPE_CHECKING`` blocks excluded.
+
+    Every body is walked: module, class, function/async function, ``try`` and
+    ``with``.  Only ``TYPE_CHECKING`` subtrees are skipped, since nothing in
+    them runs.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: list[str] = []
 
@@ -64,6 +91,14 @@ def _imports(path: Path) -> list[str]:
             elif isinstance(node, ast.If):
                 walk(node.body, type_only)
                 walk(node.orelse, type_only)
+            elif isinstance(node, _BODY_NODES):
+                walk(node.body, type_only)
+                # ``except``/``else``/``finally`` and ``with`` items can hold
+                # statements of their own.
+                for field in ("handlers", "orelse", "finalbody"):
+                    inner = getattr(node, field, None)
+                    if inner:
+                        walk(inner, type_only)
             elif type_only:
                 continue
             elif isinstance(node, ast.ImportFrom):

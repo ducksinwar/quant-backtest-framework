@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable
 
 from backtester.pipeline.action_group_log import ActionGroupLog
 from backtester.pipeline.actions import ActionGroup
+from backtester.pipeline.synthesis import SynthesisRule
 from backtester.market.calendar_provider import CalendarProvider
 from backtester.market.data_view import DataView
 from backtester.market.identifiers import ClassTicker
@@ -37,10 +37,11 @@ class BaseSignal(ABC):
     #: Synthesis rules this strategy declares, in the order they should run —
     #: that order is the only ordering contract; there is no registry or
     #: canonical tuple.  An empty tuple (the default) means no mechanical
-    #: synthesis.  A rule is stateless.  The engine reads this attribute
-    #: directly, so a subclass that misspells an override keeps the empty
-    #: default and runs no rules — declare it here.
-    synthesis_rules: tuple[Callable, ...] = ()
+    #: synthesis.  A rule is a stateless ``SynthesisRule(name, fn)``: it
+    #: declares the name its emissions are stamped with.  The engine reads this
+    #: attribute directly, so a subclass that misspells an override keeps the
+    #: empty default and runs no rules — declare it here.
+    synthesis_rules: tuple[SynthesisRule, ...] = ()
 
     def __init__(
         self,

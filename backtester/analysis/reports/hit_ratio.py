@@ -3,13 +3,18 @@ from __future__ import annotations
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._schema import OneOf, Tokens
 
 
 class HitRatioReport(BaseReport):
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    config_schema = {
+        "include": Tokens({"gross", "net", "total_trades"}),
+        "timeframe": OneOf({"yearly", "monthly"}),
+    }
+
+    def build(self, summary, trades, dataset, report_config, output_name):
         rows = dataset.base
-        cfg = summary.normalize_config(report_config)
+        cfg = summary.normalize_config(report_config, "hit_ratio")
         timeframe = cfg.get("timeframe", "yearly")
         include = cfg.get("include")
 
@@ -25,6 +30,7 @@ class HitRatioReport(BaseReport):
                 continue
             seen.add(tid)
             trade_rows.append({
+                "trade_id": tid,
                 "entry_date": d["trade_entry_date"] or "",
                 "gross_total": totals[tid]["gross"],
                 "net_total": totals[tid]["net"],
@@ -36,22 +42,20 @@ class HitRatioReport(BaseReport):
 
         want_all = include is None
 
-        try:
-            dates = pd.to_datetime(tdf["entry_date"], errors="coerce")
-            if timeframe == "monthly":
-                tdf["group"] = dates.dt.strftime("%Y-%m")
-            else:
-                tdf["group"] = dates.dt.year.astype(str)
-        except Exception:
-            n = len(tdf)
-            row = {}
-            if want_all or "gross" in include:
-                row["hit_ratio_gross"] = (tdf["gross_total"] > 0).mean()
-            if want_all or "net" in include:
-                row["hit_ratio_net"] = (tdf["net_total"] > 0).mean()
-            if want_all or "total_trades" in include:
-                row["total_trades"] = n
-            return {output_name: pd.DataFrame([row], index=["total"])}
+        # A bad ``entry_date`` is a data error, not a reason to emit a
+        # bucket-less single row: name the trades whose date did not parse.
+        dates = pd.to_datetime(tdf["entry_date"], errors="coerce")
+        unparsed = dates.isna()
+        if unparsed.any():
+            bad_ids = tdf.loc[unparsed, "trade_id"].tolist()
+            raise ValueError(
+                f"hit_ratio cannot parse entry_date for trade(s) {bad_ids}; "
+                f"the dates were {tdf.loc[unparsed, 'entry_date'].tolist()}"
+            )
+        if timeframe == "monthly":
+            tdf["group"] = dates.dt.strftime("%Y-%m")
+        else:
+            tdf["group"] = dates.dt.year.astype(str)
 
         cols = {}
         if want_all or "gross" in include:

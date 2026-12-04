@@ -3,13 +3,20 @@ from __future__ import annotations
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._schema import Tokens
 
 
 class TradeSummaryReport(BaseReport):
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    config_schema = {
+        "include": Tokens({
+            "holding_days", "tags", "underlying", "gross_pnl", "cost",
+            "net_pnl", "gross_pnl_pct", "cost_pct", "net_pnl_pct",
+        }),
+    }
+
+    def build(self, summary, trades, dataset, report_config, output_name):
         rows = dataset.base
-        cfg = summary.normalize_config(report_config)
+        cfg = summary.normalize_config(report_config, "trade_summary")
         include = cfg.get("include")
 
         totals = summary.get_trade_totals(rows)

@@ -3,13 +3,18 @@ from __future__ import annotations
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._schema import Tokens, Unchecked
 
 
 class DrawdownTableReport(BaseReport):
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    config_schema = {
+        "include": Tokens({"gross", "net"}),
+        "top_n": Unchecked(),
+    }
+
+    def build(self, summary, trades, dataset, report_config, output_name):
         rows = dataset.base
-        cfg = summary.normalize_config(report_config)
+        cfg = summary.normalize_config(report_config, "drawdown_table")
         top_n = cfg.get("top_n", 10)
         include = cfg.get("include")
         has_capital = summary.capital is not None and summary.capital > 0

@@ -10,6 +10,10 @@ the backend that builds it (:mod:`backtester.pipeline.execution`), not here.
 mappings inside are therefore shared with the caller, not copied; a consumer
 must treat them as read-only.  The ``action_group_id <-> order_group_id`` pair
 lives on :class:`~backtester.pipeline.order_mapping.OrderMapping`, not here.
+
+``freeze()`` seals the log when a run finishes: appending afterwards raises.
+Sealing is idempotent and legal on an empty log, so a cold start may rebuild a
+log from restored records and then seal it.
 """
 
 from __future__ import annotations
@@ -23,9 +27,18 @@ class ExecutionGroupLog:
     def __init__(self):
         self._records: list[ExecutionGroupRecord] = []
         self._by_group: dict[str, ExecutionGroupRecord] = {}
+        self._sealed = False
+
+    def freeze(self) -> None:
+        """Seal the log: a finished run's history is read-only."""
+        self._sealed = True
 
     def append(self, record: ExecutionGroupRecord) -> ExecutionGroupRecord:
         """Append *record* and return it -- the same object, not a copy."""
+        if self._sealed:
+            raise RuntimeError(
+                f"{type(self).__name__} is sealed; a run's log is written once"
+            )
         if not isinstance(record, ExecutionGroupRecord):
             raise TypeError(
                 f"ExecutionGroupLog.append expects an ExecutionGroupRecord, "

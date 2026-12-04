@@ -18,6 +18,11 @@ from backtester.analysis.reports.hit_ratio import HitRatioReport
 from backtester.analysis.reports.drawdown_table import DrawdownTableReport
 from backtester.analysis.reports.by_underlying import ByUnderlyingReport
 
+#: Report name -> class.  **Dict order is the per-underlying sheet order** for
+#: every report except ``by_underlying`` itself, which derives its fan-out from
+#: this mapping: inserting a report mid-literal moves the sheets below it in
+#: every underlying's block.  Sorting the names instead would decouple the two
+#: at the cost of a reading order nobody asked for.
 REPORTS: dict[str, type[BaseReport]] = {
     "equity_curve": EquityCurveReport,
     "trade_summary": TradeSummaryReport,

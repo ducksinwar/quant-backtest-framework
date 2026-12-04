@@ -18,9 +18,9 @@ The backtester's daily loop assigns both when it appends the group to the
 :class:`~backtester.pipeline.action_group_log.ActionGroupLog` at emission:
 ``action_group_id`` is a ``uuid.uuid4().hex`` string and ``emission_date`` is
 :attr:`AggregationContext.date` (the loop asserts the two agree).  The log also
-stamps one ``action_id`` onto each action.
-``provenance`` is drawn from :data:`PROVENANCE_CONSTANTS` -- ``"signal"`` for
-alpha emissions, rule names for mechanical emissions by synthesis rules.
+stamps one ``action_id`` onto each action and the group's ``provenance``:
+``"signal"`` for a signal's own emissions, the rule's declared name for an
+emission a synthesis rule produced.  A signal that sets any of them is a bug.
 
 **Identity and scope.**  An Action names a book scope.  ``trade_id`` scopes a
 trade-level operation (a NEW that extends an existing trade, or an UNWIND of a
@@ -100,26 +100,12 @@ class Side(str, Enum):
     SHORT = "SHORT"
 
 
-#: Documented provenance constants.  ``"signal"`` is the value alpha emissions
-#: carry; the rule names are the mechanical emissions of synthesis rules.
-#: ``roll_rule`` is a **conscious reserved constant** -- roll is future work,
-#: not a corpse.  ``netting_rule`` is deliberately absent: netting is an
-#: order-level module, not an action-group source.
+#: The value the log stamps on a signal's own emissions.  It is the **only**
+#: provenance constant: every other value is the declared name of the synthesis
+#: rule that emitted the group, so there is no closed vocabulary to keep in
+#: step with the rule set -- and no constant to go stale when a rule is
+#: renamed.
 PROVENANCE_SIGNAL = "signal"
-PROVENANCE_ROLL_RULE = "roll_rule"
-PROVENANCE_AUTO_UNWIND_RULE = "auto_unwind_rule"
-PROVENANCE_HEDGE_REBALANCE_RULE = "hedge_rebalance_rule"
-PROVENANCE_SCALING_RULE = "scaling_rule"
-
-PROVENANCE_CONSTANTS: frozenset[str] = frozenset(
-    {
-        PROVENANCE_SIGNAL,
-        PROVENANCE_ROLL_RULE,
-        PROVENANCE_AUTO_UNWIND_RULE,
-        PROVENANCE_HEDGE_REBALANCE_RULE,
-        PROVENANCE_SCALING_RULE,
-    }
-)
 
 #: Leg-dict keys that carry no contract identity and are therefore not part of
 #: :class:`ContractSpec`: ``size`` and ``tags`` are carried by ``LegSpec``,
@@ -428,10 +414,16 @@ class ActionGroup:
     belongs to the scaling rule, which is future work).  There is also no
     group-level sizing date: a group may span structures sized on different
     days, so the reference observation rides each :class:`StructureSpec`.
+
+    ``provenance`` is **engine-assigned**, never declared: the log stamps it at
+    emission, so the label identifies the emitter rather than what the emitter
+    claims.  The value is ``"signal"`` for a signal's own emissions and the
+    rule's declared name for a synthesis emission.  Leaving it ``None`` is the
+    only legal thing a signal can do; setting it raises.
     """
 
-    provenance: str
-    actions: tuple[Action, ...]
+    provenance: str | None = None
+    actions: tuple[Action, ...] = ()
     action_group_id: str | None = None
     emission_date: str | None = None
 
@@ -439,8 +431,11 @@ class ActionGroup:
         object.__setattr__(self, "actions", tuple(self.actions or ()))
         if not self.actions:
             raise ValueError("an ActionGroup requires at least one Action")
-        if self.provenance not in PROVENANCE_CONSTANTS:
-            raise ValueError(f"unknown provenance {self.provenance!r}")
+        if self.provenance is not None:
+            raise ValueError(
+                "provenance is assigned by the log at emission, not by the signal "
+                f"(got {self.provenance!r})"
+            )
         for action in self.actions:
             if not isinstance(action, Action):
                 raise TypeError(

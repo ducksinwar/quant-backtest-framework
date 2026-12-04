@@ -6,6 +6,11 @@ record's facts are then written exactly once by ``ActionGroupRecord.finalize``
 facts are visible (see the types-and-ownership block in
 :mod:`backtester.pipeline.actions`).
 
+**The emitter is stated, not inferred.**  ``provenance`` is an argument on
+both write methods: the caller says who is emitting, the log records it and
+interprets nothing.  The log owns the identifiers and the date; identity
+belongs to whoever hands the group over.
+
 One index makes the *global* lookups cheap: by ``action_group_id`` (the
 primary index).  Records are append-ordered, which is also emission order (the
 loop emits once per day, in day order), and retrieval by id is O(1).  Scope
@@ -22,6 +27,12 @@ trade) names neither, so before ``finalize`` it is reachable by
 ``action_group_id`` only; afterwards its fill map -- the ids the commit minted
 -- makes it findable.
 
+**Sealed after the run.**  ``freeze()`` turns the log read-only: the engine
+seals both logs when a run finishes, so a finished run's history cannot grow.
+Sealing is idempotent and legal on an empty log -- cold start rebuilds a log
+from restored records and then seals it, so it is a transition, not a mode
+reachable only from ``run()``.
+
 **No strategy scoping.**  A run has one signal, so no record carries a
 per-strategy identifier and the log has no per-strategy index or view.  The
 signal receives this log directly (see ``BaseSignal.generate_action_groups``);
@@ -36,10 +47,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 
-from backtester.pipeline.actions import (
-    ActionGroup,
-    ActionGroupRecord,
-)
+from backtester.pipeline.actions import ActionGroup, ActionGroupRecord
 
 
 class ActionGroupLog:
@@ -52,20 +60,41 @@ class ActionGroupLog:
     def __init__(self):
         self._records: list[ActionGroupRecord] = []
         self._by_action_group_id: dict[str, ActionGroupRecord] = {}
+        self._sealed = False
 
     # --- writing --------------------------------------------------------
 
+    def freeze(self) -> None:
+        """Seal the log: a finished run's history is read-only."""
+        self._sealed = True
+
     def append(
-        self, group: ActionGroup, emission_date: str
+        self,
+        group: ActionGroup,
+        emission_date: str,
+        *,
+        provenance: str,
     ) -> ActionGroupRecord:
         """Record *group* as emitted on *emission_date* and return its record.
 
-        The log owns every identifier a signal must leave unset: it stamps
-        ``action_group_id`` (``uuid4().hex``), ``emission_date`` and one
-        ``action_id`` per action, group and actions together in a single
-        ``replace``.  A signal that set any of them is a bug, not a
-        preference, so this raises instead of silently overwriting.
+        The log owns every identifier a signal must leave unset -- it stamps
+        ``action_group_id`` (``uuid4().hex``), ``emission_date``, one
+        ``action_id`` per action, and ``provenance``, group and actions
+        together in a single ``replace``.  A signal that set any of them is a
+        bug, not a preference, so this raises instead of silently overwriting.
+
+        *provenance* is required and keyword-only: the caller states the
+        emitter, and the log records it without interpreting it.  There is no
+        default because a default would have to guess, and a guess is a
+        fabricated identity indistinguishable from a real one.  It is
+        keyword-only because the two adjacent ``str`` parameters validate
+        identically, so a positional swap would write the date as the emitter
+        and raise nothing.
         """
+        if self._sealed:
+            raise RuntimeError(
+                f"{type(self).__name__} is sealed; a run's log is written once"
+            )
         if group.action_group_id is not None:
             raise ValueError(
                 f"action_group_id is assigned by the log at emission, not by "
@@ -86,6 +115,10 @@ class ActionGroupLog:
             raise ValueError(
                 "emission_date must be a non-empty ISO date string"
             )
+        if not isinstance(provenance, str) or not provenance:
+            raise ValueError(
+                f"provenance must be a non-empty string, got {provenance!r}"
+            )
 
         stamped = replace(
             group,
@@ -96,6 +129,11 @@ class ActionGroupLog:
                 for action in group.actions
             ),
         )
+        # ``provenance`` cannot ride the ``replace``: ``ActionGroup.__post_init__``
+        # rejects every non-``None`` value, which is exactly what makes a
+        # signal-declared provenance impossible.  The log is the one writer, so
+        # it sets the sealed field itself.
+        object.__setattr__(stamped, "provenance", provenance)
         if stamped.action_group_id in self._by_action_group_id:  # pragma: no cover
             raise RuntimeError(
                 f"duplicate action_group_id {stamped.action_group_id!r} -- "
@@ -108,10 +146,13 @@ class ActionGroupLog:
         return record
 
     def append_many(
-        self, groups, emission_date: str
+        self, groups, emission_date: str, *, provenance: str
     ) -> tuple[ActionGroupRecord, ...]:
-        """Append a day's patch, preserving its order."""
-        return tuple(self.append(group, emission_date) for group in groups)
+        """Append a day's patch under one emitter name, preserving its order."""
+        return tuple(
+            self.append(g, emission_date, provenance=provenance)
+            for g in groups
+        )
 
     # --- reading --------------------------------------------------------
 

@@ -5,18 +5,32 @@ import pandas as pd
 from backtester.analysis.metrics_registry import (
     METRIC_CALCULATORS,
     compute_metrics_row,
+    default_metric_names,
     split_metric_label,
 )
 from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._schema import OneOf, Tokens, Unchecked
 
 _EXCLUDED_METRICS = {"hit_ratio"}
 
 
 class PeriodicMetricsReport(BaseReport):
-    def build(self, summary, trades, dataset, report_config, output_name,
-              fx_series):
+    config_schema = {
+        "include": Tokens(
+            lambda: frozenset(
+                f"{metric}_{label}"
+                for metric in METRIC_CALCULATORS
+                if metric not in _EXCLUDED_METRICS
+                for label in ("gross", "net")
+            )
+        ),
+        "timeframe": OneOf({"yearly", "monthly"}),
+        "annualization": Unchecked(),
+    }
+
+    def build(self, summary, trades, dataset, report_config, output_name):
         rows = dataset.base
-        cfg = summary.normalize_config(report_config)
+        cfg = summary.normalize_config(report_config, "periodic_metrics")
         include = cfg.get("include")
         timeframe = cfg.get("timeframe", "yearly")
         annualization = cfg.get("annualization", 252)
@@ -60,13 +74,17 @@ class PeriodicMetricsReport(BaseReport):
 
         for label in ("gross", "net"):
             if want_all:
-                want[f"{label}_label_include"] = list(_eligible)
+                want[f"{label}_label_include"] = [
+                    name for name in default_metric_names() if name in _eligible
+                ]
             else:
                 wanted = [split_metric_label(item) for item in (include or [])]
-                li = {
+                # A list, not a set: an explicit ``include`` carries the
+                # user's column order through to ``compute_metrics_row``.
+                li = [
                     base_name for base_name, item_label in wanted
                     if item_label == label and base_name in _eligible
-                }
+                ]
                 want[f"{label}_label_include"] = li
 
         if not summary.trading_days:
@@ -101,17 +119,22 @@ class PeriodicMetricsReport(BaseReport):
                     continue
 
                 daily_full = daily_cache.get(label)
-                cum_full = cum_cache.get(label)
                 if daily_full is None or daily_full.empty:
                     continue
 
                 daily_period = daily_full.reindex(period_idx, fill_value=0.0)
-                cum_period = (
-                    cum_full.reindex(period_idx, fill_value=0.0)
-                    .ffill()
-                    .fillna(0.0)
-                )
-                cum_period = cum_period - cum_period.iloc[0]
+                # The period's own cumulative: the value at date *i* is the sum
+                # of the period's P&L through *i*, so the last value equals
+                # ``daily_period.sum()``.  The old rebase on ``cum_full`` (the
+                # run-level curve) subtracted the *close of the first day*, so
+                # the curve described days 2..n while ``daily`` described 1..n:
+                # the row contradicted itself by exactly the first day's P&L.
+                # No calculator observed that -- each reads ``daily`` or a
+                # difference against the curve's own running max, and both are
+                # invariant under a constant shift -- so this is a coherence
+                # fix, not a number that moves.  A metric reading the curve's
+                # level (ending equity) would have been wrong.
+                cum_period = daily_period.cumsum()
                 totals = summary.get_trade_totals(rows)
 
                 label_include = want.get(f"{label}_label_include")

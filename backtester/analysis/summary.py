@@ -8,6 +8,7 @@ from backtester.analysis.base_currency import build_base_structure_data
 from backtester.analysis.missing_data import apply_missing_masks, missing_masks
 from backtester.analysis.report_writer import write_results
 from backtester.analysis.reports._registry import REPORTS
+from backtester.analysis.spec_validation import validate_spec
 from backtester.analysis.structure_dataset import (
     StructureDataset,
     extract_structure_data,
@@ -26,15 +27,36 @@ def _conjunction(first, second, trade) -> bool:
     return first(trade) and second(trade)
 
 
+#: The only keys a ``Summary`` spec may hold.  A misspelled one would otherwise
+#: leave ``reports`` empty and produce nothing, with no error.
+_ALLOWED_SPEC_KEYS = frozenset({"reports", "missing_data_mode", "output"})
+
+
 class Summary:
     def __init__(self, spec: dict):
+        if not isinstance(spec, dict):
+            raise TypeError(
+                f"the summary spec must be a dict, got {type(spec).__name__}"
+            )
+        unknown = set(spec) - _ALLOWED_SPEC_KEYS
+        if unknown:
+            raise ValueError(
+                f"unknown summary spec key(s) {sorted(unknown)}; valid keys "
+                f"are {sorted(_ALLOWED_SPEC_KEYS)}"
+            )
         self._spec = spec
         self._reports_spec = spec.get("reports", {})
+        # Validate once, here: a mistyped report name or an unlabelled metric
+        # would otherwise reach the generator, miss ``REPORTS`` and produce a
+        # shorter workbook with no error.  A report registered into ``REPORTS``
+        # after this point cannot be used by this instance -- the spec is
+        # checked against the registry as it stands now.
+        validate_spec(self._reports_spec)
         mode = spec.get("missing_data_mode", "allow_partial")
-        if mode not in {"allow_partial", "all_or_nothing", "unaggregated"}:
+        if mode not in {"allow_partial", "all_or_nothing"}:
             raise ValueError(
                 f"unknown missing_data_mode {mode!r}; expected "
-                f"'allow_partial', 'all_or_nothing' or 'unaggregated'"
+                f"'allow_partial' or 'all_or_nothing'."
             )
         self._missing_mode = mode
         # Cached per generate() run, keyed by f"fx_{local}{base}": the
@@ -50,7 +72,6 @@ class Summary:
         self._trading_days: list[str] = []
         self._agg_cache: dict = {}
         self._cache: dict = {}
-        self._base_structure_data: list = []
         # Optional: widened so construction needs no currency.  The one reader
         # (``by_underlying``) compares it against a row's currency, and
         # ``None != "USD"`` is a safe miss before the first run.
@@ -69,6 +90,15 @@ class Summary:
     def base_currency(self) -> str | None:
         """The base currency of the most recent ``generate()`` run."""
         return self._base_currency
+
+    @property
+    def fx_factors(self) -> dict[str, pd.Series]:
+        """The aligned conversion factors built by the most recent ``generate()``.
+
+        The binding is read-only; the mapping is the run's live cache, populated
+        in place during conversion, so a caller must not mutate it.
+        """
+        return self._aligned_fx_factors
 
     def generate(
         self,
@@ -117,7 +147,6 @@ class Summary:
                 apply_missing_masks(
                     base_structure_data, trading_days, masks
                 )
-        self._base_structure_data = base_structure_data
 
         results: dict[str, pd.DataFrame] = {}
         self._generate_report_tree(
@@ -193,26 +222,23 @@ class Summary:
         report_cls = REPORTS.get(report_name)
         if report_cls is None:
             return
-        # One boundary object: the rows in both currencies, so no report needs
-        # the Summary's own copies.
         dataset = StructureDataset(
             local=structure_data,
             base=base_structure_data,
         )
         report = report_cls()
-        fx_series = (
-            self._aligned_fx_factors
-            if report_cls.requires_local_currency
-            else None
-        )
-        dfs = report.build(
-            self, trades, dataset, config, output_name, fx_series,
-        )
+        dfs = report.build(self, trades, dataset, config, output_name)
         results.update(dfs)
 
     def get_daily_series(
         self, structure_data: list[dict], key: str,
-    ) -> pd.Series | pd.DataFrame:
+    ) -> pd.Series:
+        """One daily series for *key*, summed over the structures given.
+
+        Always a ``Series`` indexed by the run's trading days: the structures
+        are summed per day, so the result is the book's daily increment in that
+        currency.
+        """
         if not structure_data:
             return pd.Series(dtype=float)
 
@@ -223,14 +249,6 @@ class Summary:
             return cached
 
         td_index = pd.Index(self._trading_days, dtype=object)
-
-        if self._missing_mode == "unaggregated":
-            result = pd.concat(
-                [d[key].rename(d["structure_id"]) for d in structure_data],
-                axis=1,
-            )
-            self._agg_cache[cache_key] = result
-            return result
 
         filled = [d[key].fillna(0.0).reindex(td_index, fill_value=0.0) for d in structure_data]
         result = sum(filled)
@@ -276,11 +294,28 @@ class Summary:
         return result
 
     @staticmethod
-    def normalize_config(config) -> dict:
+    def normalize_config(config, report: str) -> dict:
+        """A report's config as a dict: ``True`` becomes ``{}``.
+
+        ``report`` names the report whose config this is.  It is required: the
+        error below is the only thing that tells a reader which report is
+        misconfigured, so there is no unnamed fallback.
+
+        Anything else is a spec error and raises ``TypeError`` naming the
+        report and the offending value -- a report cannot be configured with,
+        say, a string.  ``spec_validation`` rejects the same shape at
+        construction; this is the guard for a config that reached a report by
+        another path.
+        """
+        if not isinstance(report, str) or not report:
+            raise ValueError(
+                f"report must be a non-empty string, got {report!r}"
+            )
         if config is True:
-            return {}
-        if config is None:
             return {}
         if isinstance(config, dict):
             return config
-        return {}
+        raise TypeError(
+            f"{report} config must be True or a dict, got "
+            f"{type(config).__name__} ({config!r})"
+        )

@@ -17,8 +17,11 @@ from backtester.analysis.cost_model import (
 from backtester.analysis.metrics_registry import (
     METRIC_CALCULATORS,
     BaseMetricCalculator,
+    default_metric_names,
 )
-from backtester.analysis.structure_dataset import StructureDataset
+from backtester.analysis.reports._base import BaseReport
+from backtester.analysis.reports._registry import REPORTS
+from backtester.analysis.structure_dataset import FxFactor, StructureDataset
 from backtester.analysis.summary import Summary
 from backtester.book.leg_state import LegState
 from backtester.book.position_book import (
@@ -51,10 +54,6 @@ from backtester.pipeline.action_group_log import (
     ActionGroupRecord,
 )
 from backtester.pipeline.actions import (
-    PROVENANCE_AUTO_UNWIND_RULE,
-    PROVENANCE_CONSTANTS,
-    PROVENANCE_HEDGE_REBALANCE_RULE,
-    PROVENANCE_ROLL_RULE,
     PROVENANCE_SIGNAL,
     Action,
     ActionGroup,
@@ -75,7 +74,7 @@ from backtester.pipeline.execution import (
     SimulatedExecution,
 )
 from backtester.pipeline.execution_log import ExecutionGroupLog
-from backtester.pipeline.order_mapping import OrderMapping, OrderMappingBuilder
+from backtester.pipeline.order_mapping import OrderMapping
 from backtester.pipeline.orders import (
     Order,
     OrderGroup,
@@ -83,8 +82,8 @@ from backtester.pipeline.orders import (
     OrderOutcome,
     OrderSide,
 )
-from backtester.pipeline.synthesis import Synthesis
 from backtester.signals.base_signal import BaseSignal
+from backtester.pipeline.synthesis import Synthesis, SynthesisRule
 
 __all__ = [
     # market
@@ -129,18 +128,14 @@ __all__ = [
     "OrderGroup",
     "OrderLeg",
     "OrderMapping",
-    "OrderMappingBuilder",
     "OrderOutcome",
     "OrderSide",
-    "PROVENANCE_AUTO_UNWIND_RULE",
-    "PROVENANCE_CONSTANTS",
-    "PROVENANCE_HEDGE_REBALANCE_RULE",
-    "PROVENANCE_ROLL_RULE",
     "PROVENANCE_SIGNAL",
     "Side",
     "SimulatedExecution",
     "StructureSpec",
     "Synthesis",
+    "SynthesisRule",
     "TradeSpec",
     # engine
     "AssetClassConfig",
@@ -150,11 +145,15 @@ __all__ = [
     # analysis
     "BaseCostCalculator",
     "BaseMetricCalculator",
+    "BaseReport",
     "CostModel",
     "EquityCostCalculator",
+    "FxFactor",
     "METRIC_CALCULATORS",
+    "REPORTS",
     "StructureDataset",
     "Summary",
+    "default_metric_names",
     # signals
     "BaseSignal",
 ]

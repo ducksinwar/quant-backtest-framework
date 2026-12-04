@@ -30,7 +30,6 @@ from backtester import (
     LegSpec,
     LegState,
     OrderGroup,
-    OrderMappingBuilder,
     OrderSide,
     PositionBook,
     PROVENANCE_SIGNAL,
@@ -42,6 +41,7 @@ from backtester import (
     TradeSnapshot,
     TradeSpec,
 )
+from backtester.pipeline.order_mapping import OrderMappingBuilder
 from backtester.pipeline.order_conversion import (
     action_group_to_order_group,
     build_order_groups,
@@ -187,13 +187,11 @@ def _contract(ticker, asset_class="equity"):
 
 def _books(trade_id=TRADE_ID, structure_id=STRUCTURE_ID, ticker="SPY"):
     leg = LegSnapshot(
-        ticker=ticker,
-        asset_class="equity",
+        contract=_contract(ticker),
         size=100.0,
         entry_price=100.0,
         current_price=105.0,
         leg_id="L1",
-        contract=_contract(ticker),
     )
     structure = StructureSnapshot(legs=(leg,), structure_id=structure_id)
     trade = TradeSnapshot(trade_id=trade_id, structures=(structure,))
@@ -213,8 +211,8 @@ def _multi_leg_books(trade_id=TRADE_ID, structure_id=STRUCTURE_ID):
 def _books_for(sizes, trade_id=TRADE_ID, structure_id=STRUCTURE_ID):
     """A one-structure book from ``[(ticker, signed_size), ...]``.
 
-    Every leg carries a resolved contract: ``_snapshot_contract`` raises on a
-    ``None``, so a snapshot without one cannot exercise a modification.
+    Every leg carries a resolved contract: ``OrderLeg`` rejects a non-contract
+    leg, so a snapshot without one cannot exercise a modification.
     """
     structure = StructureSnapshot(
         legs=tuple(
@@ -250,13 +248,11 @@ def _structure(sizes, structure_id="S1"):
 
 def _snapshot_leg(ticker="SPY", size=100.0, leg_id="L1"):
     return LegSnapshot(
-        ticker=ticker,
-        asset_class="equity",
+        contract=_contract(ticker),
         size=size,
         entry_price=100.0,
         current_price=105.0,
         leg_id=leg_id,
-        contract=_contract(ticker),
     )
 
 
@@ -397,10 +393,9 @@ def _leg(ticker, side, size, **spec_kwargs):
     return LegSpec(spec, side, size)
 
 
-def _ag(actions, *, provenance=PROVENANCE_SIGNAL):
+def _ag(actions):
     return ActionGroup(
         action_group_id=None,
-        provenance=provenance,
         actions=tuple(actions),
     )
 
@@ -472,7 +467,9 @@ def _convert(group, ctx=None):
     does; it never stamps twice, because the log refuses a preset id.
     """
     if group.action_group_id is None:
-        group = ActionGroupLog().append(group, "2024-01-08").action_group
+        group = ActionGroupLog().append(
+            group, "2024-01-08", provenance=PROVENANCE_SIGNAL
+        ).action_group
     builder = OrderMappingBuilder()
     order_group = action_group_to_order_group(
         group, _ctx() if ctx is None else ctx, builder
@@ -746,6 +743,7 @@ def test_conversion_records_the_group_pair_and_ownership():
     stamped = log.append(
         _create((StructureSpec(legs=(_leg("SPY", Side.LONG, 100),)),)),
         "2024-01-08",
+        provenance=PROVENANCE_SIGNAL,
     )
     builder = OrderMappingBuilder()
     order_group = action_group_to_order_group(
@@ -845,10 +843,12 @@ class TestBuildOrderGroups:
             _create((StructureSpec(legs=(
                 _leg("SPY", Side.LONG, 100, asset_class="equity"),)),)),
             "2024-01-08",
+            provenance=PROVENANCE_SIGNAL,
         )
         unwind = log.append(
             _unwind(trade_id=TRADE_ID, structure_id=STRUCTURE_ID),
             "2024-01-08",
+            provenance=PROVENANCE_SIGNAL,
         )
         builder = OrderMappingBuilder()
         groups = build_order_groups(
@@ -876,7 +876,8 @@ class TestBuildOrderGroups:
         log = ActionGroupLog()
         stamped = log.append(
             _create((StructureSpec(legs=(
-                _leg("SPY", Side.LONG, 100),)),)), "2024-01-08"
+                _leg("SPY", Side.LONG, 100),)),)), "2024-01-08",
+            provenance=PROVENANCE_SIGNAL,
         )
         group = build_order_groups((stamped,), _ctx())[0]
         assert len(group.order_group_id) == 32
@@ -887,7 +888,8 @@ class TestBuildOrderGroups:
         log = ActionGroupLog()
         stamped = log.append(
             _create((StructureSpec(legs=(
-                _leg("SPY", Side.LONG, 100),)),)), "2024-01-08"
+                _leg("SPY", Side.LONG, 100),)),)), "2024-01-08",
+            provenance=PROVENANCE_SIGNAL,
         )
         group = build_order_groups((stamped,), _ctx())[0]
         assert len(group.orders[0].order_id) == 32
@@ -910,7 +912,8 @@ class TestBuildOrderGroups:
         records = tuple(
             log.append(
                 _create((StructureSpec(legs=(
-                    _leg(ticker, Side.LONG, size),)),)), "2024-01-08"
+                    _leg(ticker, Side.LONG, size),)),)), "2024-01-08",
+                provenance=PROVENANCE_SIGNAL,
             )
             for ticker, size in (("SPY", 10), ("QQQ", 20), ("SPY", 30))
         )
@@ -1334,13 +1337,11 @@ class TestUnwindScopes:
                 StructureSnapshot(
                     legs=(
                         LegSnapshot(
-                            ticker="QQQ",
-                            asset_class="equity",
+                            contract=_contract("QQQ"),
                             size=50.0,
                             entry_price=200.0,
                             current_price=210.0,
                             leg_id="L2",
-                            contract=_contract("QQQ"),
                         ),
                     ),
                     structure_id="S2",
@@ -1355,6 +1356,7 @@ class TestUnwindScopes:
             log.append(
                 _unwind(trade_id=TRADE_ID, structure_id=structure_id),
                 "2024-01-08",
+                provenance=PROVENANCE_SIGNAL,
             )
             for structure_id in ("S1", "S2")
         ]
@@ -1398,7 +1400,8 @@ class TestContentMapping:
         records = [
             log.append(
                 _create((StructureSpec(legs=(
-                    _leg("SPY", Side.LONG, 1),)),)), "2024-01-08"
+                    _leg("SPY", Side.LONG, 1),)),)), "2024-01-08",
+                provenance=PROVENANCE_SIGNAL,
             )
             for _ in range(3)
         ]
