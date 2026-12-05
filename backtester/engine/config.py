@@ -13,9 +13,8 @@ from backtester.signals.base_signal import BaseSignal
 class AssetClassConfig:
     pricer: BasePricer
     risk_measures: list[str] = field(default_factory=list)
-    #: Unchanged until the P&L-decomposition interface lands (design_notes
-    #: §3.12): the engine refuses a non-``None`` value at construction, so this
-    #: cannot be narrowed to a type that does not exist yet.
+    #: Scaffolding for P&L decomposition (design_notes §3.12): the engine
+    #: rejects a non-``None`` value at construction.
     pnl_calculator: object | None = None
     record_pricing_inputs: bool = False
 
@@ -42,8 +41,5 @@ class BacktestConfig:
     #: exposing the loop day's own close.
     data_feed: DataFeed | None = None
     #: Execution backend: the backtest/live parity boundary.  ``None`` uses the
-    #: default :class:`~backtester.pipeline.execution.SimulatedExecution`.  Unlike the
-    #: required ``calendar_provider``, a ``None`` default is honest here: a
-    #: backtest cannot meaningfully run without simulated execution, so the
-    #: default is the only sensible backend rather than a silent fallback.
+    #: default :class:`~backtester.pipeline.execution.SimulatedExecution`.
     execution_backend: ExecutionBackend | None = None

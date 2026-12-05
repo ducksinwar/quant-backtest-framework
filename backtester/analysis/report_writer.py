@@ -1,9 +1,7 @@
 """Writing a summary's report frames to disk.
 
-Split out of :class:`~backtester.analysis.summary.Summary`: computing results and
-publishing them are different jobs, and only this one knows about file
-formats.  ``Summary.generate`` calls :func:`write_results` when its spec
-carries an ``output`` block.
+Only this module knows about file formats.  ``Summary.generate`` calls
+:func:`write_results` when its spec carries an ``output`` block.
 """
 
 from __future__ import annotations

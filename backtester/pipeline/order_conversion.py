@@ -13,29 +13,24 @@ complete set for the loop day, produced by
 :class:`~backtester.pipeline.synthesis.Synthesis`, which the engine runs immediately
 before conversion and whose output length it asserts.
 
-**Layering.**  Netting stays out-of-band (a future order-in / order-out module
-between conversion and execution).
-
 All scopes are representable: whole-book (``trade_id=None``), whole-trade
 (``trade_id`` set), and one structure (``trade_id`` and ``structure_id`` set,
 optionally with a partial ``size``).
 
 **Resolved identity.**  A NEW leg resolves ``ContractSpec`` -> ``Contract``
 at conversion, passing ``trade_date=ctx.date`` (T) so a relative tenor anchors
-to the trade date rather than to the T-1 book mark; TARGET legs copy
-``LegSnapshot.contract``.  ``trade_date`` is a *calendar* anchor only:
-conversion may use T for settlement arithmetic, but it may not read T-live
-market data.  A future pricer that needs a decision vintage (e.g. PIT
-reference data) takes an explicit ``as_of`` (T-1) parameter instead of reusing
-the trade date.  Conversion mints the trade/structure ids and writes the frozen
-ownership edges and the group pair into an ``OrderMappingBuilder``.
+to the trade date rather than to the T-1 book mark; a modification leg --
+partial add or unwind -- copies ``LegSnapshot.contract``.  ``trade_date`` is
+a *calendar* anchor only: conversion may use T for settlement arithmetic, but
+it may not read T-live market data.  Conversion mints the trade/structure ids
+and writes the frozen ownership edges and the group pair into an
+``OrderMappingBuilder``.
 
 **Anchor formula.**  A structure-scoped modification carries a positive
 magnitude ``q`` expressed on the anchor leg; every leg's magnitude scales by
 ``|size_i| * q / |anchor|``, and each leg's direction is the action crossed
-with that leg's own sign.  For a single-leg structure the ratio is ``1``.  The
-multi-leg-modification gate is gone: a proportional modification is defined on
-any structure.
+with that leg's own sign.  For a single-leg structure the ratio is ``1``.  A
+proportional modification is defined on any structure.
 
 **Structure rule.**  A created structure's legs must share ``underlying``,
 ``asset_class``, ``instrument`` and ``currency``; ``multiplier`` is

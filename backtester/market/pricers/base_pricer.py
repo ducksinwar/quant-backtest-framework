@@ -11,13 +11,9 @@ class BasePricer(ABC):
     #: vocabulary instead of restated, so a key added to ``CONTRACT_SPEC_KEYS``
     #: cannot silently start leaking into ``params``.
     #:
-    #: ``tags`` is the one key the two vocabularies disagree on, deliberately:
-    #: ``ContractSpec.params`` reserves it (``actions.py``) while a leg dict may
-    #: carry it, so it is *not* infra here and would be copied into ``params``
-    #: if it ever reached ``_build_contract``.  It cannot today -- the converter
-    #: assembles the leg dict from ``ContractSpec.params``, which rejects it --
-    #: and subtracting it keeps the asymmetry stated rather than turning it
-    #: into an accident.
+    #: ``tags`` is the one key the two vocabularies disagree on, so it is *not*
+    #: in the infra set: ``ContractSpec.params`` rejects it, and a leg dict the
+    #: converter builds therefore cannot carry it into ``Contract.params``.
     _INFRA_KEYS = frozenset(CONTRACT_SPEC_KEYS) | (LEG_DICT_INFRA_KEYS - {"tags"})
 
     def _build_contract(self, resolved: dict) -> Contract:
@@ -77,8 +73,7 @@ class BasePricer(ABC):
         ``trade_date`` is the **trade date (T)** -- the anchor for calendar and
         settlement arithmetic (a ``1M`` tenor matures one month from T).  It is
         not a decision vintage: a pricer needing T-1 reference data (PIT) takes
-        an explicit ``as_of``, so look-ahead cannot hide behind the trade date
-        (design_notes §3.6, §7).
+        an explicit ``as_of``.
         """
         ...
 
@@ -87,12 +82,12 @@ class BasePricer(ABC):
 
         Default: no-op -- instruments with no T-live fields (equity, futures,
         FX forwards) are complete after ``resolve_instrument``.  A pricer with
-        a T-live resolved term (e.g. a future FX/OTC option's ``strike``)
+        a T-live resolved term (an FX/OTC option's ``strike``, for instance)
         overrides this and returns
         ``dataclasses.replace(contract, params={**contract.params,
         "strike": value})`` when the term is not yet set.  Resolved T-live
         terms live in ``params``, not in separate ``Contract`` fields, so they
-        remain inside the pricer cache key (design_notes §3.6).
+        remain inside the pricer cache key.
         """
         return contract
 

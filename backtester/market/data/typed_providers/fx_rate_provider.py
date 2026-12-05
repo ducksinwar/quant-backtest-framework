@@ -14,7 +14,7 @@ class FxRateProvider:
     (e.g. ``EURUSD_eod.csv``) and is served by the DataFeed under the
     ``"eod_prices"`` dataset with the pair name as the ticker. The pair
     convention is ``{from}{to}`` -- e.g. ``EURUSD`` is the amount of USD
-    per 1 EUR. No backend changes are required.
+    per 1 EUR.
 
     Conversion lookup order:
       1. from == to              -> 1.0
@@ -55,7 +55,6 @@ class FxRateProvider:
         Returns ``None`` when the pair is entirely unavailable (missing file)
         so the caller can skip conversion for the leg. Present-but-gappy data
         is returned with NaN so the caller's forward-fill handles the gaps.
-        No day-by-day looping -- all pair resolution is vectorized.
         """
         if from_currency == to_currency:
             return pd.Series(1.0, index=self._range_index(start, end))

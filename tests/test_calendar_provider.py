@@ -401,7 +401,7 @@ class TestCsvParsingIntegration:
 
     def test_extra_columns_file_parsed_by_column_name(self):
         prov = _csv_provider()
-        with pytest.warns(UserWarning, match="not consumed in Phase 2"):
+        with pytest.warns(UserWarning, match="ignored by the pipeline"):
             days = prov.trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
         assert days == [
             "2024-01-01",
@@ -500,7 +500,7 @@ class TestBackendExtraColumnWarning:
             warnings.simplefilter("always")
             prov.trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
             prov.trading_days(["EXTRA_COLS"], "2024-02-01", "2024-02-05")
-        matching = [w for w in caught if "not consumed in Phase 2" in str(w.message)]
+        matching = [w for w in caught if "ignored by the pipeline" in str(w.message)]
         assert len(matching) == 1
         # The stored key includes the ``holidays/`` path segment.
         assert backend._warned_holiday_files == {
@@ -512,17 +512,17 @@ class TestBackendExtraColumnWarning:
             warnings.simplefilter("always")
             _csv_provider().trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
             _csv_provider().trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
-        matching = [w for w in caught if "not consumed in Phase 2" in str(w.message)]
+        matching = [w for w in caught if "ignored by the pipeline" in str(w.message)]
         assert len(matching) == 2
 
     def test_warning_is_not_repeated_on_a_cache_hit(self):
         prov = _csv_provider()
-        with pytest.warns(UserWarning, match="not consumed in Phase 2"):
+        with pytest.warns(UserWarning, match="ignored by the pipeline"):
             prov.trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             prov.trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
-        assert [w for w in caught if "not consumed" in str(w.message)] == []
+        assert [w for w in caught if "ignored by the pipeline" in str(w.message)] == []
 
     def test_warning_is_attributed_to_the_provider_frame(self):
         # stacklevel=4 lands on the provider method: the frame a consumer of
@@ -533,7 +533,7 @@ class TestBackendExtraColumnWarning:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             prov.trading_days(["EXTRA_COLS"], "2024-01-01", "2024-01-07")
-        matching = [w for w in caught if "not consumed in Phase 2" in str(w.message)]
+        matching = [w for w in caught if "ignored by the pipeline" in str(w.message)]
         assert len(matching) == 1
         assert Path(matching[0].filename).name == "calendar_provider.py"
         source_lines, first_line = inspect.getsourcelines(CalendarProvider.trading_days)

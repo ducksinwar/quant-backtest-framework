@@ -3,14 +3,14 @@
 The cost model reads the **execution log** and the **order mapping**: for every
 filled record, every order's fills carry the completed contract, the signed
 size and the execution price.  That is everything a cost calculator needs, so
-the backtester no longer computes or stores cost exposures.
+the engine computes and stores no cost exposure of its own.
 
 Costs are aggregated per ``structure_id`` (``OrderMapping`` owns the edge) and
 returned as daily local-currency series; ``Summary`` subtracts them from the
 structure's gross P&L.
 
-Calculators are keyed by ``(asset_class, instrument)`` -- the same key shape
-the dispatcher uses (design_notes §3.13).
+Calculators are keyed by ``(asset_class, instrument)``, the same key shape the
+dispatcher uses.
 """
 
 from abc import ABC, abstractmethod
@@ -49,13 +49,9 @@ class CostModel:
         """Aggregate filled-order costs into per-structure daily series.
 
         Every filled order's ``(asset_class, instrument)`` must have a
-        calculator; the first uncovered pair raises ``ValueError``.  §3.13
-        sanctions a partial costing, but a missing calculator is not a partial
-        costing -- it makes ``net == gross`` and the workbook shows no sign of
-        it, so the report cannot be read honestly.  This is a configuration
-        error, the same class as an unknown instrument with no pricer, which
-        ``engine/pnl.py`` already raises for.  A calculator returning ``0.0`` is
-        the explicit way to say an instrument is free.
+        calculator; the first uncovered pair raises ``ValueError``.  A
+        calculator returning ``0.0`` is the explicit way to say an instrument
+        is free.
 
         The same rule governs the three order-level gaps: an order with no
         legs, a ``FILLED`` record that carries no fills for the order, and an
@@ -76,8 +72,8 @@ class CostModel:
                 if not order.legs:
                     # Tripwire: ``Order.__post_init__`` rejects an empty
                     # order, so nothing public reaches this.  It stays a
-                    # refusal rather than a skip so a future Order that
-                    # relaxes that rule cannot cost an order at zero.
+                    # refusal rather than a skip, so no order is ever costed
+                    # at zero.
                     raise ValueError(
                         f"order {order.order_id!r} cannot be costed: it has "
                         f"no legs"

@@ -1257,7 +1257,7 @@ class TestSummaryRegistryExtensibility:
         summary = Summary({"reports": {"trade_summary": True}})
         saved = REPORTS.pop("trade_summary")
         try:
-            with pytest.raises(RuntimeError, match="no longer registered"):
+            with pytest.raises(RuntimeError, match="not registered"):
                 _generate(
                     summary, [t1], None,
                     trading_days=[

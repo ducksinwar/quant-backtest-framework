@@ -88,8 +88,8 @@ class CsvBackend:
             self._warned_holiday_files.add(filepath)
             warnings.warn(
                 f"Holiday file '{filepath}' contains additional column(s) "
-                f"{extra_columns} that are not consumed in Phase 2 "
-                f"(reserved for future half-day/hours support).",
+                f"{extra_columns} that are ignored by the pipeline: there is "
+                f"no half-day or intraday handling.",
                 # The stack at warn time is:
                 #   _load_holidays(1) -> CsvBackend.get_holiday_dates(2)
                 #   -> DataFeed.get_holiday_dates(3) -> provider method(4)
@@ -113,9 +113,9 @@ class CsvBackend:
 
         This is a **dumb storage read**: every stored row is returned as-is,
         including rows on days a calendar would call invalid.  Calendar
-        masking and reindexing are orchestrated by ``DataFeed`` (§8.1), so a
-        future ``SqlBackend`` can serve raw rows without duplicating that
-        logic.  An unknown dataset raises; a missing ticker degrades to
+        masking and reindexing are orchestrated by ``DataFeed``, so a backend
+        serves raw rows without duplicating that logic.  An unknown dataset
+        raises; a missing ticker degrades to
         ``None``, as does a mapped ticker with no observations
         (missing/empty CSV).
         """
@@ -130,9 +130,8 @@ class CsvBackend:
     def get_holiday_dates(self, code: str) -> frozenset[str]:
         """Full holiday set for calendar *code* (``{base_dir}/holidays/{CODE}.csv``).
 
-        Returns a ``frozenset`` so a caller cannot mutate the cached set.  In
-        Phase 2 the whole file is returned; point-in-time vintages would add an
-        ``as_of`` parameter here rather than a new dataset name.
+        Returns a ``frozenset`` so a caller cannot mutate the cached set.  The
+        whole file is returned.
         """
         return self._load_holidays(code)
 

@@ -30,8 +30,7 @@ class BaseSignal(ABC):
     default for a strategy that does not declare a market.
 
     There is no per-strategy identifier: the framework runs one signal per
-    backtest, so identity is the signal instance itself.  Strategy tagging, when
-    needed, is added at the §10 ingestion boundary (``StrategyRun``), not here.
+    backtest, so identity is the signal instance itself.
     """
 
     #: Synthesis rules this strategy declares, in the order they should run —

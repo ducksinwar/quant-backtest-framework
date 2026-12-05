@@ -14,9 +14,8 @@ validator that recursed would have to import the registry.
 the two calls are independent and no caller has to know which comes first.
 
 **Why ``report_name`` and ``key`` are parameters.**  Each validator owns its own
-message, so a new validator can word its error as its shape deserves.  Hoisting
-a shared ``f"{report}.{key} at {where}: "`` prefix into the walker would flatten
-every message into one template -- do not "clean up" these two away.
+message, so a new validator can word its error as its shape deserves -- do not
+"clean up" these two away.
 """
 
 from __future__ import annotations

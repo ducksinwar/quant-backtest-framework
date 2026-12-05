@@ -52,8 +52,9 @@ class LegSnapshot:
     #: rule needs the series; appending to the live leg afterwards must not
     #: change it.
     daily_total_pnl: tuple[float, ...] = ()
-    #: Stays empty until the decomposition path lands (design_notes §3.12) --
-    #: the same scaffolding convention as ``AssetClassConfig.pnl_calculator``.
+    #: Scaffolding for P&L decomposition (design_notes §3.12), the same
+    #: convention as ``AssetClassConfig.pnl_calculator``: the engine leaves it
+    #: empty.
     component_pnls: dict = field(default_factory=dict)
     #: Operational labels copied verbatim from ``LegState.tags``, duplicates
     #: included: this is live state, not a deduped analysis bag.
@@ -158,7 +159,7 @@ class PositionBook:
 
 
 def build_position_book(active_trades: list[Trade], date: str) -> PositionBook:
-    """The book at *date*: always built (nothing gates it now)."""
+    """The book at *date*: one snapshot per active trade."""
     trade_snapshots = []
     for trade in active_trades:
         structure_snapshots = []

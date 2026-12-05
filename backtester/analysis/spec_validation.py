@@ -1,11 +1,8 @@
 """Report-spec validation: a mistyped spec fails at construction, not silently.
 
-The engine refuses bad input loudly at every stage; the analysis layer used to
-be the exception.  A misspelled report name reached
-``Summary._generate_report_tree``, missed ``REPORTS`` and returned quietly, so a
-run came back with a shorter workbook and no error.  :func:`validate_spec` walks
-the same tree the generator walks and raises ``ValueError`` naming the offending
-key and the valid alternatives, so no report can be silently absent.
+:func:`validate_spec` walks the same tree the generator walks and raises
+``ValueError`` naming the offending key and the valid alternatives, so no
+report can be silently absent.
 
 What is checked (and nothing else -- a per-report key this module does not know
 about is left to the report):

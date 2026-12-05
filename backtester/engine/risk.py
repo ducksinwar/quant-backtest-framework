@@ -10,8 +10,8 @@ def compute_risk_measures(active_trades, asset_class_configs, date):
             for leg_state in structure.legs:
                 # The same refusal the P&L path makes (``engine/pnl.py``): a leg
                 # whose instrument has no config is a wiring error, not a leg
-                # to skip.  Skipping left the signal with no risk measure and
-                # nothing said about why.
+                # to skip.  A skip leaves the signal with no risk measure and
+                # no reason why.
                 cfg = require_asset_class_config(
                     asset_class_configs,
                     leg_state.contract.asset_class,
@@ -24,9 +24,9 @@ def compute_risk_measures(active_trades, asset_class_configs, date):
                     raw = pricer.risk_measures(
                         leg_state.contract, date, risk_measures
                     )
-                    # ``None`` is the sanctioned data-missing signal
-                    # (design_notes §3.6, §3.9 step 3): pad with NaN, do not
-                    # raise.  A *dict* means the pricer answered, so an empty
+                    # ``None`` is the sanctioned data-missing signal: pad
+                    # with NaN, do not raise.  A *dict* means the pricer
+                    # answered, so an empty
                     # or partial dict is a pricer that cannot supply a
                     # requested measure -- that raises.  An ``or {}`` here
                     # would make the two cases indistinguishable.

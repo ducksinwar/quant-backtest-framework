@@ -16,7 +16,7 @@ Here the backend completes any T-live contract field via
 completed contract at the loop day ``T``, and builds a :class:`LegFill` carrying
 that completed contract.
 
-**All-or-nothing (as-built).**  There are no partial fills in the backtest.
+**All-or-nothing.**  There are no partial fills in the backtest.
 """
 
 from __future__ import annotations
@@ -155,11 +155,10 @@ class SimulatedExecution(ExecutionBackend):
         """Complete (if needed), price, and build fills for one order.
 
         Returns the order's fills, or ``None`` when a leg's price is
-        unavailable.  The single path is *complete -> price -> fill*; no
-        separate NEW/TARGET branches.  The block *reason* is not a probe
-        result: a group carries one ``blocked_code`` -- a literal today
-        because exactly one code exists -- and which orders blocked is
-        ``probe_status``.
+        unavailable.  The single path is *complete -> price -> fill*, for every
+        action type.  The block *reason* is not a probe result: a group carries
+        one ``blocked_code`` -- exactly one code exists -- and which orders
+        blocked is ``probe_status``.
         """
         fills = []
         for leg in order.legs:

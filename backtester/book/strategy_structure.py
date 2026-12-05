@@ -5,11 +5,7 @@ class StrategyStructure:
     """A structure's `entry_date` is the date it first opened — the start of its
     `daily_total_pnl`.  A trade's `entry_date` is its first structure's
     `entry_date`; later structures (via extend) have their own later
-    `entry_date`.  Roll lineage is not carried by a distinct entry-date field:
-    when roll lands (planned), it is a synthesis rule that emits
-    `[UNWIND(old), NEW-extend(new)]` in one ActionGroup with `intent="roll"`,
-    and commit performs the roll-specific writes (`entry_date` inheritance, P&L
-    concatenation, `replaces_structure_id` on the new structure).
+    `entry_date`.
 
     Sizes change only through `apply_deltas`, which applies one executed signed
     delta per leg together with the price it executed at.  The caller writes no
@@ -35,10 +31,7 @@ class StrategyStructure:
 
         `entry_date` is the start of the structure's `daily_total_pnl`; it
         equals `Trade.entry_date` for the trade's first structure, and is later
-        for structures added via extend. Under the roll special case (planned),
-        commit may explicitly set `entry_date` to the predecessor structure's
-        value; this is the only case where `entry_date` differs from the
-        structure's actual open date.
+        for structures added via extend.
         """
         if self.entry_date is None:
             self.entry_date = date

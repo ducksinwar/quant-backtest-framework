@@ -13,14 +13,13 @@ performs no calendar math.
   clamped: a strategy's pre-backtest lookback must keep working, and a ``start``
   before the instrument's first data point simply returns the shorter available
   series (the ``Series.loc[start:end]`` behaviour -- no raise).
-* :meth:`DataView.reference_price` is the sizing read -- the most recent
-  actual observation at or before the cutoff.  The feed resolves it with the
-  same calendar masking as ``get_series`` but as a backward walk over the raw
-  rows (``DataFeed.get_latest_observation``), so no dense series is generated.
-  It never reads the loop day's own data; there is no staleness bound.  A
-  market closed for a week sizes on its first re-open day instead of silently
-  skipping, and :meth:`reference_price_date` makes the observation date
-  visible.
+* :meth:`DataView.reference_price` is the sizing read, and it never reads the
+  loop day's own data: it takes the most recent actual observation at or
+  before the cutoff, so a market closed for a week sizes on its first re-open
+  day and there is no staleness bound.  :meth:`reference_price_date` reports
+  which observation it used; the resolution itself is the feed's
+  ``get_latest_observation``, a backward walk over the raw rows that never
+  builds a dense series.
 
 Terminology: **T-1** means the *calendar day before T* -- the cutoff, a
 structural bound.

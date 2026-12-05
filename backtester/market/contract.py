@@ -11,14 +11,12 @@ _READ_ONLY = "Contract.params is read-only"
 class _FrozenParams(dict):
     """A dict whose mutators raise.  Picklable, unlike ``MappingProxyType``.
 
-    A plain ``dict`` subclass is *not* picklable at the default protocol:
-    unpickling a dict subclass repopulates it through ``__setitem__``, which
-    this class overrides, so ``pickle.loads`` fails with ``TypeError: Contract
-    .params is read-only`` at protocols 2-5 (``pickle.DEFAULT_PROTOCOL`` is 4)
-    while protocols 0-1 happen to work.  ``__reduce__`` rebuilds from a plain
-    dict instead, so every protocol round-trips and ``copy.deepcopy`` works
-    too.  Serialisation is a contract (design_notes §3.14), so this is pinned
-    by a test rather than left to a probe.
+    Unpickling a dict subclass repopulates it through ``__setitem__``, which
+    this class overrides, so without ``__reduce__`` ``pickle.loads`` would
+    fail.  ``__reduce__`` rebuilds from a plain dict instead, so every pickle
+    protocol round-trips and ``copy.deepcopy`` works too.  Serialisation is a
+    contract (design_notes §3.14), so this is pinned by a test rather than
+    left to a probe.
     """
 
     def __init__(self, values=()):
@@ -63,10 +61,10 @@ class Contract:
     (``spot``, ``future``, ``option``, ``forward``, ``swap``), and
     ``underlying`` the underlying identifier.  Identity fields are stamped
     from reference data at resolve time; ``underlying`` self-heals to the
-    instrument ticker when not supplied.  T-live
-    resolved terms (e.g. a future FX/OTC option's ``strike``) will be written
-    into ``params`` by ``pricer.complete_contract``, not as separate base
-    fields -- this keeps them inside the pricer cache key (design_notes §3.6).
+    instrument ticker when not supplied.  Terms resolved only at execution
+    time (*T-live*) belong in ``params``, written by
+    ``pricer.complete_contract``, not added as separate base fields: they stay
+    inside the pricer cache key there.
 
     ``params`` is frozen at construction (a shallow freeze: the mapping cannot
     be rebound or mutated, its values are not copied).  Use ``Contract`` for

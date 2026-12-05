@@ -10,8 +10,7 @@ class DataFeed:
     The backend is a **dumb storage adapter**: it returns raw rows and
     reference metadata.  This class orchestrates calendar masking and
     reindexing on top of those raw rows, so the clean contract is the same
-    for every backend (CSV today, SQL later) and the backend never duplicates
-    calendar logic (§8.1).
+    for every backend and the backend never duplicates calendar logic.
     """
 
     def __init__(self, backend):
@@ -109,8 +108,7 @@ class DataFeed:
         ``series_meta.csv``.
 
         Duplicate dates: unlike ``get_series`` (whose ``reindex`` raises), this
-        method returns the later row.  This is a deliberate choice for
-        robustness.
+        method returns the later row.
         """
         if dataset != "eod_prices":
             raise ValueError(
@@ -124,8 +122,8 @@ class DataFeed:
         if raw is None or len(raw) == 0:
             return None, None
 
-        # Stored rows are normally date-ordered; the reindex path used to
-        # impose order implicitly, so enforce it here where it does not hold.
+        # Stored rows are normally date-ordered.  An out-of-order file would
+        # break the binary search below, so order is enforced once, here.
         if not raw.index.is_monotonic_increasing:
             raw = raw.sort_index()
 
@@ -155,7 +153,7 @@ class DataFeed:
         return None, None
 
     def get_holiday_dates(self, code: str) -> frozenset[str]:
-        """Holiday dates for calendar *code* (see ``CalendarProvider``, §3.5).
+        """Holiday dates for calendar *code* (see ``CalendarProvider``).
 
         Raises ``FileNotFoundError`` for an unknown code: a calendar code is a
         configuration identifier, not a ticker to degrade on.  ``get_value`` /

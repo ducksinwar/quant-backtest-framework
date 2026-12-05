@@ -16,12 +16,11 @@ def build_base_structure_data(
     structure_data: list[dict], base_currency: str,
     fx_provider, trading_days: list[str], aligned_fx_factors: dict,
 ) -> list[dict]:
-    """Convert every non-base structure to the base currency
-    (post-processing).
+    """Convert every non-base structure to the base currency.
 
     Runs after missing-data handling and cost application have already
-    been applied to the local-currency structure data (design_notes.md 3.10
-    step 4). Structures already in the base currency are copied through.
+    been applied to the local-currency structure data.  Structures already in
+    the base currency are copied through.
     """
     td_index = pd.Index(trading_days, dtype=object)
     base_structure_data: list[dict] = []

@@ -30,14 +30,14 @@ class SMACrossoverSignal(BaseSignal):
     masked series).  The observation date rides the new structure's
     ``reference_price_date`` via ``DataView.reference_price_date``.
     The signal holds **no market-data feed of its own**: every read goes through
-    the ``DataView``.  The existing guards are preserved: a missing or
-    non-positive price skips the entry, and a non-positive computed size skips
-    it too (reachable only for a non-positive ``notional``).
+    the ``DataView``.  A missing or non-positive price skips the entry, and a
+    non-positive computed size skips it too (reachable only for a non-positive
+    ``notional``).
 
     Calendar gating is signal-side: per ticker, the entry/unwind is skipped
     entirely unless :meth:`BaseSignal.is_tradable` says the market is open on
     the loop day.  There is no engine check stage to reject the order later,
-    so emitting nothing is what keeps a closed day silent (``stderr == 0``).
+    so emitting nothing is what keeps a closed day silent.
     """
 
     def __init__(

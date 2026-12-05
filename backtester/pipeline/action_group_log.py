@@ -29,17 +29,14 @@ trade) names neither, so before ``finalize`` it is reachable by
 
 **Sealed after the run.**  ``freeze()`` turns the log read-only: the engine
 seals both logs when a run finishes, so a finished run's history cannot grow.
-Sealing is idempotent and legal on an empty log -- cold start rebuilds a log
-from restored records and then seals it, so it is a transition, not a mode
-reachable only from ``run()``.
+Sealing is idempotent and legal on an empty log: a cold start rebuilds a log
+from restored records and then seals it.
 
 **No strategy scoping.**  A run has one signal, so no record carries a
 per-strategy identifier and the log has no per-strategy index or view.  The
 signal receives this log directly (see ``BaseSignal.generate_action_groups``);
 the append-only convention is therefore a convention, not a structural
-guarantee: a signal can call ``log.append()``.  A read-only signal-facing view
-is deferred until a real multi-strategy need exists, and per-strategy tagging is
-deferred to the §10 ingestion boundary (``StrategyRun``).
+guarantee: a signal can call ``log.append()``.
 """
 
 from __future__ import annotations
@@ -180,8 +177,8 @@ class ActionGroupLog:
         group names no structure at all, so the fill map is what binds an
         action to the structure it created.
 
-        O(records) per call; no structure index is kept.  If this ever becomes
-        hot the fix is a cache **inside this log**, never a second record type.
+        O(records) per call; no structure index is kept.  If it becomes hot,
+        the fix is a cache **inside this log**, never a second record type.
         """
         found: list[ActionGroupRecord] = []
         for record in self._records:
@@ -208,8 +205,8 @@ class ActionGroupLog:
         creating group names no trade, so the fill map is what binds an action
         to the trade it created.
 
-        O(records) per call; no trade index is kept.  If this ever becomes hot
-        the fix is a cache **inside this log**, never a second record type.
+        O(records) per call; no trade index is kept.  If it becomes hot, the
+        fix is a cache **inside this log**, never a second record type.
         """
         found: list[ActionGroupRecord] = []
         for record in self._records:

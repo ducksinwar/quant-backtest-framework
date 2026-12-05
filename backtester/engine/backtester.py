@@ -51,8 +51,7 @@ class Backtester:
                 raise NotImplementedError(
                     f"AssetClassConfig.pnl_calculator is not yet supported "
                     f"for {key!r}; P&L decomposition (AssetPnlCalculator) is "
-                    f"a Phase 2 feature (design_notes §3.12).  Leave it None "
-                    f"until the decomposition path lands."
+                    f"not implemented.  Leave it None."
                 )
         # Shallow copy on purpose: the per-asset-class mapping is copied so a
         # caller still holding its dict cannot reach into the engine, while the

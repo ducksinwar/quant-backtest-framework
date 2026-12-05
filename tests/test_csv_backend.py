@@ -132,7 +132,7 @@ class TestCsvBackendHolidays:
         assert len(calls) == 2
 
     def test_extra_columns_are_warned_once_per_instance(self, test_backend):
-        with pytest.warns(UserWarning, match="not consumed in Phase 2"):
+        with pytest.warns(UserWarning, match="ignored by the pipeline"):
             holidays = test_backend.get_holiday_dates("EXTRA_COLS")
         assert holidays == frozenset({"2024-01-04", "2024-01-06"})
         # Cached: a second call neither re-reads nor re-warns.

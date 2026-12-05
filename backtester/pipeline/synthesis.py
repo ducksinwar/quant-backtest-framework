@@ -3,7 +3,7 @@
 Runs after the signal emits its action groups and before order conversion.
 Synthesis may only **add**: every rule returns newly created groups, which the
 action-group log stamps and the working set absorbs.  Removal and replacement
-are deliberately out of scope (design_notes §3.8).
+are out of scope.
 """
 
 from __future__ import annotations

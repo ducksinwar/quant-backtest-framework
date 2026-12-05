@@ -61,17 +61,14 @@ class Summary:
             )
         # Take ownership: the caller's dict cannot reach this Summary after
         # construction, so an edit to it cannot invalidate the validation
-        # below.  Same intent as Backtester's config copy
-        # (backtester/engine/backtester.py:57-65); this one clones nested
-        # containers, because a spec is a tree and that config held one flat
-        # mapping.
+        # below.  Same intent as ``Backtester.__init__``'s config copy; this
+        # one clones nested containers, because a spec is a tree and that
+        # config held one flat mapping.
         snapshot = _copy_spec(spec)
         self._reports_spec = snapshot.get("reports", {})
-        # Validate once, here: a mistyped report name or an unlabelled metric
-        # would otherwise reach the generator, miss ``REPORTS`` and produce a
-        # shorter workbook with no error.  A report registered into ``REPORTS``
-        # after this point cannot be used by this instance -- the spec is
-        # checked against the registry as it stands now.
+        # Validate once, here.  A report registered into ``REPORTS`` after this
+        # point cannot be used by this instance -- the spec is checked against
+        # the registry as it stands now.
         validate_spec(self._reports_spec)
         mode = snapshot.get("missing_data_mode", "allow_partial")
         if mode not in {"allow_partial", "all_or_nothing"}:
@@ -243,8 +240,8 @@ class Summary:
         report_cls = REPORTS.get(report_name)
         if report_cls is None:
             raise RuntimeError(
-                f"report {report_name!r} is no longer registered; the spec "
-                f"was validated against REPORTS as it stood at construction"
+                f"report {report_name!r} is not registered; the spec was "
+                f"validated against REPORTS as it stood at construction"
             )
         dataset = StructureDataset(
             local=structure_data,

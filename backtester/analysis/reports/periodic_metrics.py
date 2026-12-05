@@ -120,9 +120,8 @@ class PeriodicMetricsReport(BaseReport):
                     continue
 
                 daily_period = daily_full.reindex(period_idx, fill_value=0.0)
-                # The period's own cumulative: its last value is the period's
-                # sum and it covers the same days as ``daily_period``; a rebase
-                # would describe days 2..n and contradict the row.
+                # The period's own cumulative, whose last value is the
+                # period's sum.
                 cum_period = daily_period.cumsum()
                 row.update(_metrics_for(pnl_label, daily_period, cum_period))
 

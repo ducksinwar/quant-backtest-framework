@@ -7,9 +7,7 @@ public method is therefore a pure function of its arguments plus the feed, and
 all three are controlled exclusively by the *call-time* declaration (the codes
 passed in), never by construction state.
 
-This module deliberately imports no pandas: the only date arithmetic it needs is
-day-level, and ``datetime`` keeps the provider's dependency surface identical to
-the rest of the engine core.
+This module imports no pandas: every date calculation it needs is day-level.
 """
 
 from __future__ import annotations
@@ -35,8 +33,7 @@ def _calendar_day(value: str) -> datetime.date:
     ``next_valid_day`` parse their input exactly once, here.  Anything ISO-like
     is accepted -- ``"2024-01-04"``, ``"2024-01-04 23:00:00"``, a
     timezone-suffixed timestamp -- because only the leading ``YYYY-MM-DD`` is
-    significant.  The truncation of the time component is explicit rather than
-    incidental.
+    significant.
     """
     return datetime.date.fromisoformat(str(value)[:10])
 
@@ -46,9 +43,8 @@ def _is_base_week_and_not_holiday(
 ) -> bool:
     """The single source of truth for the Mon-Fri + holiday-exclusion rule.
 
-    Shared by ``is_valid_calendar_day``, ``next_valid_day``, and
-    ``prev_valid_day`` -- and by ``_is_business_day``, which passes an empty
-    holiday set -- to ensure consistent calendar validation across the module.
+    Shared by every method here, including ``_is_business_day``, which passes
+    an empty holiday set.
     """
     return day.weekday() < 5 and day.isoformat() not in holidays
 
@@ -69,11 +65,9 @@ class CalendarProvider:
     Calendars are identified by opaque *holiday codes* (Bloomberg-style, e.g.
     ``"US"``, ``"HK"``).  Each code maps to a set of full non-trading days
     served by the ``DataFeed``'s backend (``get_holiday_dates``).  The
-    per-code primitives are called ``is_valid_day`` / ``next_valid_day`` /
-    ``prev_valid_day`` because
-    the same methods will serve trading, settlement and fixing calendars alike,
-    while the union method keeps the name ``trading_days`` because it produces
-    the simulation calendar consumed by ``BacktestResult.trading_days`` /
+    per-code primitives are ``is_valid_day`` / ``next_valid_day`` /
+    ``prev_valid_day``; ``trading_days`` is the union method, and it produces
+    the simulation calendar consumed by ``BacktestResult.trading_days`` and
     ``Summary``.
 
     There is no "no-holidays" mode: an unknown or empty code fails loudly with
@@ -166,9 +160,8 @@ class CalendarProvider:
     def prev_valid_day(self, holiday_code: str, date: str) -> str:
         """Last valid day strictly before ``date`` for a single code.
 
-        Mirror image of ``next_valid_day`` (added for the Phase 2 ``DataView``,
-        which resolves an instrument's last observable day): ``"all"`` -> the
-        previous calendar day.  Otherwise the code's holiday set is resolved
+        Mirror image of ``next_valid_day``: ``"all"`` -> the previous calendar
+        day.  Otherwise the code's holiday set is resolved
         **before** any day is examined -- the same fail-loud ordering, so an
         unknown or empty code raises ``FileNotFoundError`` on any input date
         instead of short-circuiting on a weekend -- then the calendar steps
@@ -202,8 +195,8 @@ class CalendarProvider:
 
         ``class_ticker`` is the reference-data key -- the tradable product
         code: a product root (``ES``), a spot symbol (``SPY``) or an option
-        root; a contract code may currently act as its own class key until
-        futures resolution lands.  The provider stays I/O-free: the product's
+        root; a contract code may act as its own class key.  The provider
+        stays I/O-free: the product's
         ``tradable_calendar`` code is resolved through the ``DataFeed`` and
         the day is then tested with :meth:`is_valid_day`.  A class ticker with
         no instrument reference row raises ``FileNotFoundError`` -- a

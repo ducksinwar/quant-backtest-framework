@@ -39,8 +39,7 @@ is two structures.
 
 **Anchor leg.**  ``StructureSpec.legs[0]`` is the **anchor** leg.  A
 modification size is expressed on the anchor; the other legs scale
-proportionally.  This single convention is what lets the signed-size formula
-below be stated on one number.
+proportionally.
 
 **Signed size.**  ``anchor_current`` is the anchor leg's signed book size.
 The action size is a positive magnitude; the new anchor magnitude is
@@ -50,12 +49,11 @@ Direction is decided per leg: on **creation** ``LegSpec.side`` sets it; on
 **modification** it is the action type against the leg's current signed size,
 so an UNWIND buys on a short and sells on a long.
 
-**Fractional policy (interim).**  An action keeps exact fractional values.
-Conversion carries them into ``OrderLeg.quantity`` unchanged: equity uses
-adjusted data and fractional shares are fine, so nothing rounds.  Lot rounding
-is deferred; no lot-sizing config exists.  A future reduction that would zero
-the size is refused at action construction (``size > 0``), not expressed as a
-zero-sized modification.
+**Fractional policy.**  An action keeps exact fractional values.  Conversion
+carries them into ``OrderLeg.quantity`` unchanged: equity uses adjusted data
+and fractional shares are fine, so nothing rounds.  A reduction that would
+zero the size is refused at action construction (``size > 0``), not expressed
+as a zero-sized modification.
 
 **Append-only log, write-once facts.**  Append-only means *no record is ever
 removed*, not that records are immutable: ``ActionGroupLog.append`` creates the
@@ -84,9 +82,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
 class ActionType(str, Enum):
     """The action a patch asks for; 1:1 with the ``Action`` strings.
 
-    The single-action subset implements ``NEW`` and ``UNWIND``.  ``ROLL`` is
-    future engine-program surface (the engine still refuses it) and is not a
-    member of this closed set.
+    ``ROLL`` is not a member of this closed set: an action typed ``"ROLL"`` is
+    rejected at construction.
     """
 
     NEW = "NEW"
@@ -102,9 +99,7 @@ class Side(str, Enum):
 
 #: The value the log stamps on a signal's own emissions.  It is the **only**
 #: provenance constant: every other value is the declared name of the synthesis
-#: rule that emitted the group, so there is no closed vocabulary to keep in
-#: step with the rule set -- and no constant to go stale when a rule is
-#: renamed.
+#: rule that emitted the group.
 PROVENANCE_SIGNAL = "signal"
 
 #: Leg-dict keys that carry no contract identity and are therefore not part of
@@ -292,8 +287,7 @@ class Action:
     *conversion-time*: it needs the book, so it is not enforced here.
 
     ``action_id`` is minted by the log at emission, exactly like
-    :attr:`ActionGroup.action_group_id`: a signal leaves it ``None``.  The
-    field sits last so positional construction keeps its meaning.
+    :attr:`ActionGroup.action_group_id`: a signal leaves it ``None``.
     """
 
     type: ActionType
@@ -410,10 +404,10 @@ class ActionGroup:
 
     ``action_group_id`` / ``emission_date`` are assigned by the log at emission.
     There is deliberately **no** group-level ``tags``: trade-level tags ride
-    :class:`TradeSpec`, and there is no replacement-lineage field (replacement
-    belongs to the scaling rule, which is future work).  There is also no
-    group-level sizing date: a group may span structures sized on different
-    days, so the reference observation rides each :class:`StructureSpec`.
+    :class:`TradeSpec`, and there is no replacement-lineage field.  There is
+    also no group-level sizing date: a group may span structures sized on
+    different days, so the reference observation rides each
+    :class:`StructureSpec`.
 
     ``provenance`` is **engine-assigned**, never declared: the log stamps it at
     emission, so the label identifies the emitter rather than what the emitter
