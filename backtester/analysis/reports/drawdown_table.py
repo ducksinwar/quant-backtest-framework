@@ -3,13 +3,15 @@ from __future__ import annotations
 import pandas as pd
 
 from backtester.analysis.reports._base import BaseReport
-from backtester.analysis.reports._schema import Tokens, Unchecked
+from backtester.analysis.reports._schema import Int, Tokens
 
 
 class DrawdownTableReport(BaseReport):
     config_schema = {
         "include": Tokens({"gross", "net"}),
-        "top_n": Unchecked(),
+        # No upper bound: a small book can legitimately have more drawdown
+        # episodes than the default of ten.  Zero is not a request.
+        "top_n": Int(minimum=1),
     }
 
     def build(self, summary, trades, dataset, report_config, output_name):

@@ -9,7 +9,7 @@ from backtester.analysis.metrics_registry import (
     split_metric_label,
 )
 from backtester.analysis.reports._base import BaseReport
-from backtester.analysis.reports._schema import Tokens, Unchecked
+from backtester.analysis.reports._schema import Int, Tokens
 
 
 class MetricsReport(BaseReport):
@@ -21,7 +21,10 @@ class MetricsReport(BaseReport):
                 for label in ("gross", "net")
             ) | {"capital"}
         ),
-        "annualization": Unchecked(),
+        # Trading days per year: 252 for equities, 365 for a 24/7 calendar.
+        # The bounds keep ``np.sqrt(annualization)`` (Sharpe) and the
+        # annualised-return divisor away from zero.
+        "annualization": Int(minimum=1, maximum=365),
     }
 
     def build(self, summary, trades, dataset, report_config, output_name):
@@ -29,8 +32,6 @@ class MetricsReport(BaseReport):
         cfg = summary.normalize_config(report_config, "metrics")
         include = cfg.get("include")
         annualization = cfg.get("annualization", 252)
-        if isinstance(annualization, bool):
-            annualization = 252
 
         want_all = include is None
         has_capital = summary.capital is not None and summary.capital > 0

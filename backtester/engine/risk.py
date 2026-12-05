@@ -1,26 +1,22 @@
 """Risk measures: the end-of-day greeks each leg carries into the snapshot."""
 
 from backtester.book.leg_state import append_day
+from backtester.pipeline.instrument_lookup import require_asset_class_config
 
 
 def compute_risk_measures(active_trades, asset_class_configs, date):
     for trade in active_trades:
         for structure in trade.active_structures:
             for leg_state in structure.legs:
-                key = (
-                    leg_state.contract.asset_class,
-                    leg_state.contract.instrument,
-                )
                 # The same refusal the P&L path makes (``engine/pnl.py``): a leg
                 # whose instrument has no config is a wiring error, not a leg
                 # to skip.  Skipping left the signal with no risk measure and
                 # nothing said about why.
-                if key not in asset_class_configs:
-                    raise ValueError(
-                        f"Unknown instrument: asset_class={key[0]!r} "
-                        f"instrument={key[1]!r}"
-                    )
-                cfg = asset_class_configs[key]
+                cfg = require_asset_class_config(
+                    asset_class_configs,
+                    leg_state.contract.asset_class,
+                    leg_state.contract.instrument,
+                )
                 pricer = cfg.pricer
                 risk_measures = cfg.risk_measures
 

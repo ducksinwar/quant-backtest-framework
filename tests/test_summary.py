@@ -482,6 +482,40 @@ class TestSummarySpecValidation:
             },
         })
 
+    def test_annualization_below_one_is_rejected(self):
+        # ``np.sqrt(0)`` divides, so Sharpe came back inf/nan in a sheet.
+        for report in ("metrics", "periodic_metrics"):
+            with pytest.raises(ValueError, match="at least 1"):
+                Summary({"reports": {report: {"annualization": 0}}})
+
+    def test_annualization_above_a_daily_calendar_is_rejected(self):
+        for report in ("metrics", "periodic_metrics"):
+            with pytest.raises(ValueError, match="at most 365"):
+                Summary({"reports": {report: {"annualization": 366}}})
+
+    def test_top_n_zero_is_rejected(self):
+        with pytest.raises(ValueError, match="at least 1"):
+            Summary({"reports": {"drawdown_table": {"top_n": 0}}})
+
+    def test_a_bool_is_not_an_integer(self):
+        with pytest.raises(TypeError, match="must be an int"):
+            Summary({"reports": {"metrics": {"annualization": True}}})
+
+    def test_a_float_is_not_an_integer(self):
+        with pytest.raises(TypeError, match="must be an int"):
+            Summary({"reports": {"drawdown_table": {"top_n": 3.0}}})
+
+    def test_a_string_annualization_is_rejected(self):
+        with pytest.raises(TypeError, match="must be an int"):
+            Summary({"reports": {"metrics": {"annualization": "252"}}})
+
+    def test_the_annualization_bounds_are_accepted(self):
+        for value in (1, 252, 365):
+            Summary({"reports": {"metrics": {"annualization": value}}})
+
+    def test_a_positive_top_n_is_accepted(self):
+        Summary({"reports": {"drawdown_table": {"top_n": 3}}})
+
     def test_a_report_with_no_schema_rejects_any_key(self):
         from backtester.analysis.reports import REPORTS, BaseReport
 
@@ -790,6 +824,70 @@ class TestSummaryHitRatio:
         assert "hit_ratio_gross" in df.columns
         assert "hit_ratio_net" in df.columns
 
+    def test_include_order_does_not_reorder_columns(self):
+        """The fixed gross/net/total_trades order is deliberate.
+
+        Unlike ``metrics`` and ``periodic_metrics``, this report does not carry
+        the user's ``include`` order into its column order: the columns are the
+        requested subset of a fixed sequence, so nobody should "fix" it to
+        match the other two.  The second assertion is the reason the body and
+        the total row must be built from one predicate -- if they drifted,
+        pandas would write NaN into the total row and nothing would raise.
+        """
+        leg_id = "leg_001"
+        trade, leg = _make_trade(
+            "t1", "2024-01-02", None,
+            leg_id, [10.0, -5.0, 20.0, -10.0, 5.0],
+        )
+
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        spec = {"reports": {"hit_ratio": {"include": ["total_trades", "net"]}}}
+        summary = Summary(spec)
+        result = _generate(
+            summary, [trade], cost_model,
+            trading_days=[
+                "2024-01-02", "2024-01-03", "2024-01-04",
+                "2024-01-05", "2024-01-06", "2024-01-07",
+            ],
+        )
+
+        df = result["hit_ratio"]
+        assert list(df.columns) == ["hit_ratio_net", "total_trades"]
+        assert not df.loc["total"].isna().any()
+
+
+class TestSummarySpecSnapshot:
+    def test_spec_edit_after_construction_is_not_seen(self):
+        """Characterises the snapshot that makes the removed guard safe.
+
+        ``build()`` no longer refuses a config naming an excluded metric: the
+        spec validator refuses it at construction, and the constructor clones
+        the caller's spec, so the config reaching ``build()`` is always the one
+        that was validated.  Had the edit below reached ``build()``, the old
+        guard's ``ValueError`` would have fired.
+        """
+        leg_id = "leg_001"
+        trade, leg = _make_trade(
+            "t1", "2024-01-02", None,
+            leg_id, [10.0, -5.0, 20.0, -10.0, 5.0],
+        )
+
+        cost_model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        spec = {"reports": {"periodic_metrics": {"timeframe": "yearly"}}}
+        summary = Summary(spec)
+        spec["reports"]["periodic_metrics"]["include"] = ["hit_ratio_gross"]
+        trading_days = [
+            "2024-01-02", "2024-01-03", "2024-01-04",
+            "2024-01-05", "2024-01-06", "2024-01-07",
+        ]
+        result = _generate(
+            summary, [trade], cost_model, trading_days=trading_days,
+        )
+
+        df = result["periodic_metrics"]
+        assert "return_gross" in df.columns
+        assert "hit_ratio_gross" not in df.columns
+
 
 class TestSummaryPeriodicMetrics:
     def test_periodic_metrics_yearly(self):
@@ -823,8 +921,9 @@ class TestSummaryPeriodicMetrics:
         Both spellings fail at the same door now, and both must fail: the
         labelled one is a well-formed metric the report excludes, so its
         declared vocabulary omits it; the bare one is not a metric name at all.
-        Either way the spec validator refuses it at construction -- ``build()``
-        keeps its own guard for a config that reached it by another path.
+        Either way the spec validator refuses it at construction, and the
+        constructor snapshots the spec, so the config reaching ``build()`` is
+        always the one that was validated.
         """
         with pytest.raises(ValueError, match="hit_ratio"):
             Summary(
@@ -874,6 +973,39 @@ class TestSummaryPeriodicMetrics:
         daily_mean = sum([0.0, -5.0, 1.0, 1.0, 0.0, 0.0]) / 6
         expected_calmar = daily_mean * 252 / 5.0
         assert df.loc["2024", "calmar_gross"] == pytest.approx(expected_calmar)
+
+    def test_period_drawdown_is_measured_from_the_opening_level(self):
+        """The deepest decline is measured from the period's opening level.
+
+        2024's daily P&L is ``[-2, -5, 8]``, so its cumulative is
+        ``[-2, -7, 1]`` and the first observation is also the first running
+        max.  Read from the first close the drawdown is ``-5``; read from the
+        opening level -- the account's opening balance standing as a peak --
+        it is ``-7``.  The first day's loss is invisible without that leading
+        0, which is why the trade must be open before the period starts:
+        ``_make_trade`` prepends a ``0.0`` at the entry date, so a trade
+        entering on the period's first day would make that day 0 and the
+        case would never fire.
+        """
+        trade, leg = _make_trade(
+            "t1", "2023-12-28", None, "leg_001", [0.0, -2.0, -5.0, 8.0],
+        )
+        trading_days = [
+            "2023-12-28", "2023-12-29",
+            "2024-01-02", "2024-01-03", "2024-01-04",
+        ]
+        summary = Summary(
+            {"reports": {"periodic_metrics": {"timeframe": "yearly"}}}
+        )
+        result = _generate(
+            summary, [trade], None, trading_days=trading_days,
+        )
+        df = result["periodic_metrics"]
+
+        assert df.loc["2024", "max_drawdown_gross"] == pytest.approx(-7.0)
+        # 2023 holds the entry day's own 0.0 and the day after it: no decline
+        # from its opening level, so the drawdown stays 0.
+        assert df.loc["2023", "max_drawdown_gross"] == pytest.approx(0.0)
 
     def test_every_periods_cumulative_ends_at_the_periods_sum(
         self, monkeypatch
@@ -1112,6 +1244,53 @@ class TestSummaryRegistryExtensibility:
         )
         assert not any("by_underlying" in key for key in result)
         assert "SPY_equity_curve" in result
+
+    def test_a_report_unregistered_after_construction_is_refused(self):
+        # The spec was validated against REPORTS as it stood at construction.
+        # A registry that changed under the instance must fail, not shorten
+        # the workbook.
+        from backtester.analysis.reports import REPORTS
+
+        t1, _ = _make_trade(
+            "t1", "2024-01-02", None, "leg_001", [10.0, 5.0],
+        )
+        summary = Summary({"reports": {"trade_summary": True}})
+        saved = REPORTS.pop("trade_summary")
+        try:
+            with pytest.raises(RuntimeError, match="no longer registered"):
+                _generate(
+                    summary, [t1], None,
+                    trading_days=[
+                        "2024-01-02", "2024-01-03", "2024-01-04",
+                    ],
+                )
+        finally:
+            REPORTS["trade_summary"] = saved
+
+
+class TestStructureDatasetCalendarAlignment:
+    """An off-calendar date names the owner that supplied it."""
+
+    def test_an_off_calendar_entry_or_exit_names_its_owner(self):
+        trading_days = ["2024-01-02", "2024-01-03", "2024-01-04"]
+
+        entered_late, _ = _make_trade(
+            "t1", "2024-01-06", None, "leg_001", [10.0, 5.0],
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"structure s_t1 \(trade t1\) entered on 2024-01-06",
+        ):
+            extract_structure_data([entered_late], {}, trading_days)
+
+        exited_late, _ = _make_trade(
+            "t2", "2024-01-02", "2024-01-06", "leg_001", [10.0, 5.0],
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"trade t2 exited on 2024-01-06, which is not a trading day",
+        ):
+            extract_structure_data([exited_late], {}, trading_days)
 
 
 class _FakeFxProvider:

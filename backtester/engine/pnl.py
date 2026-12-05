@@ -1,6 +1,7 @@
 """Mark to market: one P&L increment per leg, per loop day, before the signal."""
 
 from backtester.book.leg_state import append_day
+from backtester.pipeline.instrument_lookup import require_asset_class_config
 
 
 def compute_daily_pnl(active_trades, asset_class_configs, date):
@@ -9,13 +10,9 @@ def compute_daily_pnl(active_trades, asset_class_configs, date):
             for leg_state in structure.legs:
                 asset_class = leg_state.contract.asset_class
                 instrument = leg_state.contract.instrument
-                key = (asset_class, instrument)
-                if key not in asset_class_configs:
-                    raise ValueError(
-                        f"Unknown instrument: asset_class={asset_class!r} "
-                        f"instrument={instrument!r}"
-                    )
-                cfg = asset_class_configs[key]
+                cfg = require_asset_class_config(
+                    asset_class_configs, asset_class, instrument
+                )
                 pricer = cfg.pricer
 
                 price_today = pricer.price(leg_state.contract, date)

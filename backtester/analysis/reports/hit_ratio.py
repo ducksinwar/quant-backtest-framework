@@ -57,29 +57,25 @@ class HitRatioReport(BaseReport):
         else:
             tdf["group"] = dates.dt.year.astype(str)
 
+        selected = [
+            name for name in ("gross", "net", "total_trades")
+            if want_all or name in include
+        ]
+
+        grouped = tdf.groupby("group")
         cols = {}
-        if want_all or "gross" in include:
-            cols["hit_ratio_gross"] = (
-                tdf.groupby("group")["gross_total"].apply(lambda x: (x > 0).sum() / len(x))
+        total_row = {}
+        for name in selected:
+            if name == "total_trades":
+                cols[name] = grouped.size()
+                total_row[name] = len(tdf)
+                continue
+            cols[f"hit_ratio_{name}"] = grouped[f"{name}_total"].apply(
+                lambda x: (x > 0).sum() / len(x)
             )
-        if want_all or "net" in include:
-            cols["hit_ratio_net"] = (
-                tdf.groupby("group")["net_total"].apply(lambda x: (x > 0).sum() / len(x))
-            )
-        if want_all or "total_trades" in include:
-            cols["total_trades"] = tdf.groupby("group").size()
+            total_row[f"hit_ratio_{name}"] = (tdf[f"{name}_total"] > 0).mean()
 
         df = pd.DataFrame(cols)
-
-        total_row = {}
-        n = len(tdf)
-        if want_all or "gross" in include:
-            total_row["hit_ratio_gross"] = (tdf["gross_total"] > 0).mean()
-        if want_all or "net" in include:
-            total_row["hit_ratio_net"] = (tdf["net_total"] > 0).mean()
-        if want_all or "total_trades" in include:
-            total_row["total_trades"] = n
-
         df.loc["total"] = total_row
 
         if df.empty:

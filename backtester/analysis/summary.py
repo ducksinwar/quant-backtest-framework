@@ -32,6 +32,21 @@ def _conjunction(first, second, trade) -> bool:
 _ALLOWED_SPEC_KEYS = frozenset({"reports", "missing_data_mode", "output"})
 
 
+def _copy_spec(node):
+    """Clone the container structure; callables stay by reference.
+
+    Deliberately not ``copy.deepcopy``: the stdlib deep-copies a bound
+    method's ``__self__`` (``copy._deepcopy_method``), so a spec holding a
+    bound-method filter would silently receive a copy of its receiver
+    rather than the live object.
+    """
+    if isinstance(node, dict):
+        return {k: _copy_spec(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return type(node)(_copy_spec(v) for v in node)
+    return node
+
+
 class Summary:
     def __init__(self, spec: dict):
         if not isinstance(spec, dict):
@@ -44,15 +59,21 @@ class Summary:
                 f"unknown summary spec key(s) {sorted(unknown)}; valid keys "
                 f"are {sorted(_ALLOWED_SPEC_KEYS)}"
             )
-        self._spec = spec
-        self._reports_spec = spec.get("reports", {})
+        # Take ownership: the caller's dict cannot reach this Summary after
+        # construction, so an edit to it cannot invalidate the validation
+        # below.  Same intent as Backtester's config copy
+        # (backtester/engine/backtester.py:57-65); this one clones nested
+        # containers, because a spec is a tree and that config held one flat
+        # mapping.
+        snapshot = _copy_spec(spec)
+        self._reports_spec = snapshot.get("reports", {})
         # Validate once, here: a mistyped report name or an unlabelled metric
         # would otherwise reach the generator, miss ``REPORTS`` and produce a
         # shorter workbook with no error.  A report registered into ``REPORTS``
         # after this point cannot be used by this instance -- the spec is
         # checked against the registry as it stands now.
         validate_spec(self._reports_spec)
-        mode = spec.get("missing_data_mode", "allow_partial")
+        mode = snapshot.get("missing_data_mode", "allow_partial")
         if mode not in {"allow_partial", "all_or_nothing"}:
             raise ValueError(
                 f"unknown missing_data_mode {mode!r}; expected "
@@ -64,7 +85,7 @@ class Summary:
         # conversion and exposed for reporting (e.g. the fx_<pair> column).
         self._aligned_fx_factors: dict[str, pd.Series] = {}
         self._capital = None
-        self._output = spec.get("output")
+        self._output = snapshot.get("output")
         # Run-scoped state, declared here so a Summary is constructible -- and
         # inspectable -- before its first generate().  generate() reassigns
         # every one of them; that assignment is the per-run reset, not the
@@ -221,7 +242,10 @@ class Summary:
     ):
         report_cls = REPORTS.get(report_name)
         if report_cls is None:
-            return
+            raise RuntimeError(
+                f"report {report_name!r} is no longer registered; the spec "
+                f"was validated against REPORTS as it stood at construction"
+            )
         dataset = StructureDataset(
             local=structure_data,
             base=base_structure_data,

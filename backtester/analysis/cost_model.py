@@ -57,6 +57,12 @@ class CostModel:
         ``engine/pnl.py`` already raises for.  A calculator returning ``0.0`` is
         the explicit way to say an instrument is free.
 
+        The same rule governs the three order-level gaps: an order with no
+        legs, a ``FILLED`` record that carries no fills for the order, and an
+        ownership edge with an explicit ``None`` structure id each raise
+        ``ValueError`` naming the ``order_id`` instead of costing zero.  A
+        ``BLOCKED`` group is still skipped -- it has no costs by definition.
+
         ``CostModel(...)`` not being configured at all stays legal: "no cost
         model" is a different statement from "a configured model that does not
         cover this pair".
@@ -68,7 +74,14 @@ class CostModel:
                 continue
             for order in record.order_group.orders:
                 if not order.legs:
-                    continue
+                    # Tripwire: ``Order.__post_init__`` rejects an empty
+                    # order, so nothing public reaches this.  It stays a
+                    # refusal rather than a skip so a future Order that
+                    # relaxes that rule cannot cost an order at zero.
+                    raise ValueError(
+                        f"order {order.order_id!r} cannot be costed: it has "
+                        f"no legs"
+                    )
                 asset_class = order.legs[0].contract.asset_class
                 instrument = order.legs[0].contract.instrument
                 calculator = self._calculators.get((asset_class, instrument))
@@ -81,10 +94,22 @@ class CostModel:
                     )
                 fills = record.fills.get(order.order_id, ())
                 if not fills:
-                    continue
+                    # Reachable: a FILLED record that names no fills for an
+                    # order it says executed.
+                    raise ValueError(
+                        f"order {order.order_id!r} cannot be costed: the "
+                        f"FILLED record carries no fills for it"
+                    )
                 structure_id = mapping.structure_for_order(order.order_id)
                 if structure_id is None:
-                    continue
+                    # Tripwire: a *missing* edge raises ``KeyError`` from the
+                    # line above, so only an edge that exists with an explicit
+                    # ``None`` structure id reaches here -- a shape the
+                    # ``OrderMapping`` type permits and nothing produces.
+                    raise ValueError(
+                        f"order {order.order_id!r} cannot be costed: its "
+                        f"ownership edge has no structure_id"
+                    )
                 cost = calculator.compute_cost(
                     order.order_id, fills, self._data_feed
                 )

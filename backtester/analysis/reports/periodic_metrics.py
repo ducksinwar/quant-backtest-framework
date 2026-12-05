@@ -9,7 +9,7 @@ from backtester.analysis.metrics_registry import (
     split_metric_label,
 )
 from backtester.analysis.reports._base import BaseReport
-from backtester.analysis.reports._schema import OneOf, Tokens, Unchecked
+from backtester.analysis.reports._schema import Int, OneOf, Tokens
 
 _EXCLUDED_METRICS = {"hit_ratio"}
 
@@ -25,7 +25,10 @@ class PeriodicMetricsReport(BaseReport):
             )
         ),
         "timeframe": OneOf({"yearly", "monthly"}),
-        "annualization": Unchecked(),
+        # Trading days per year: 252 for equities, 365 for a 24/7 calendar.
+        # The bounds keep ``np.sqrt(annualization)`` (Sharpe) and the
+        # annualised-return divisor away from zero.
+        "annualization": Int(minimum=1, maximum=365),
     }
 
     def build(self, summary, trades, dataset, report_config, output_name):
@@ -34,116 +37,94 @@ class PeriodicMetricsReport(BaseReport):
         include = cfg.get("include")
         timeframe = cfg.get("timeframe", "yearly")
         annualization = cfg.get("annualization", 252)
-        if isinstance(annualization, bool):
-            annualization = 252
 
         want_all = include is None
 
-        _eligible = tuple(n for n in METRIC_CALCULATORS if n not in _EXCLUDED_METRICS)
+        reportable = tuple(
+            name for name in METRIC_CALCULATORS if name not in _EXCLUDED_METRICS
+        )
+        # Not ``list(reportable)``: ``default_metric_names`` moves the ``_pct``
+        # family last, and that order is the sheet's column order.
+        default_names = [n for n in default_metric_names() if n in reportable]
 
-        # A requested metric this report cannot compute must fail loud.  Left
-        # alone it is dropped silently -- ``want[key]`` stays ``False`` and the
-        # report comes back without the column the config asked for.  Only a
-        # registry metric that ``_EXCLUDED_METRICS`` removes is refused here:
-        # capital-dependent metrics are filtered later, per row, inside
-        # ``compute_metrics_row``, so ``return_pct`` and ``max_drawdown_pct``
-        # stay legitimate requests.
-        for item in (include or []):
-            base_name, _ = split_metric_label(item)
-            # An unlabelled metric name splits into two words ("hit" /
-            # "ratio"), so the raw item is checked as well: both forms of the
-            # request have to fail loud.
-            metric = base_name if base_name in METRIC_CALCULATORS else item
-            if metric in METRIC_CALCULATORS and metric not in _eligible:
-                raise ValueError(
-                    f"periodic_metrics cannot report {metric!r} "
-                    f"(requested as {item!r}): it is excluded from periodic "
-                    f"reporting"
-                )
-
-        want: dict[str, bool] = {}
-        needs: dict[str, bool] = {}
-        for label in ("gross", "net"):
-            for base_name in _eligible:
-                key = f"{base_name}_{label}"
-                want[key] = want_all or key in (include or [])
-            needs[label] = any(
-                want.get(f"{base_name}_{label}", False)
-                for base_name in _eligible
-            )
-
-        for label in ("gross", "net"):
-            if want_all:
-                want[f"{label}_label_include"] = [
-                    name for name in default_metric_names() if name in _eligible
+        # The names each label computes, in the user's column order -- exactly
+        # what ``compute_metrics_row`` receives.  ``labels_needed`` is derived: a
+        # non-empty list is the only reason to fetch a label's series.
+        if want_all:
+            metrics_by_label = {
+                pnl_label: list(default_names) for pnl_label in ("gross", "net")
+            }
+        else:
+            parsed = [split_metric_label(item) for item in include]
+            metrics_by_label = {
+                pnl_label: [
+                    base for base, item_label in parsed
+                    if item_label == pnl_label and base in reportable
                 ]
-            else:
-                wanted = [split_metric_label(item) for item in (include or [])]
-                # A list, not a set: an explicit ``include`` carries the
-                # user's column order through to ``compute_metrics_row``.
-                li = [
-                    base_name for base_name, item_label in wanted
-                    if item_label == label and base_name in _eligible
-                ]
-                want[f"{label}_label_include"] = li
+                for pnl_label in ("gross", "net")
+            }
+        labels_needed = {
+            pnl_label: bool(names) for pnl_label, names in metrics_by_label.items()
+        }
 
         if not summary.trading_days:
             return {}
 
         td_dates = pd.to_datetime(pd.Index(summary.trading_days), errors="coerce")
         if timeframe == "monthly":
-            labels = td_dates.strftime("%Y-%m")
+            period_of_day = td_dates.strftime("%Y-%m")
         else:
-            labels = td_dates.year.astype(str)
+            period_of_day = td_dates.year.astype(str)
 
-        unique_periods = list(dict.fromkeys(labels))
+        unique_periods = list(dict.fromkeys(period_of_day))
 
         daily_cache: dict[str, pd.Series] = {}
         cum_cache: dict[str, pd.Series] = {}
-        for label in ("gross", "net"):
-            if needs[label]:
-                daily_cache[label] = summary.get_daily_series(rows, label)
-                cum_cache[label] = summary.get_cumulative_series(rows, label)
+        for pnl_label in ("gross", "net"):
+            if labels_needed[pnl_label]:
+                daily_cache[pnl_label] = summary.get_daily_series(rows, pnl_label)
+                cum_cache[pnl_label] = summary.get_cumulative_series(rows, pnl_label)
+
+        def _metrics_for(pnl_label, daily, cumulative):
+            """One labelled metric dict for *pnl_label* over the series given."""
+            metrics_row = compute_metrics_row(
+                daily=daily,
+                cumulative=cumulative,
+                totals=summary.get_trade_totals(rows),
+                capital=summary.capital,
+                names=metrics_by_label[pnl_label],
+                annualization=annualization,
+                summary=summary,
+                label=pnl_label,
+            )
+            return {
+                f"{base_name}_{pnl_label}": value
+                for base_name, value in metrics_row.items()
+            }
 
         rows_out = []
         for period in unique_periods:
-            period_mask = labels == period
+            period_mask = period_of_day == period
             period_dates_arr = [
                 d for d, m in zip(summary.trading_days, period_mask) if m
             ]
             period_idx = pd.Index(period_dates_arr)
 
             row = {}
-            for label in ("gross", "net"):
-                if not needs[label]:
+            for pnl_label in ("gross", "net"):
+                if not labels_needed[pnl_label]:
                     continue
 
-                daily_full = daily_cache.get(label)
+                daily_full = daily_cache.get(pnl_label)
                 if daily_full is None or daily_full.empty:
                     continue
 
                 daily_period = daily_full.reindex(period_idx, fill_value=0.0)
-                # The period's own cumulative: the value at date *i* is the sum
-                # of the period's P&L through *i*, so the last value equals
-                # ``daily_period.sum()``.  The old rebase on ``cum_full`` (the
-                # run-level curve) subtracted the *close of the first day*, so
-                # the curve described days 2..n while ``daily`` described 1..n:
-                # the row contradicted itself by exactly the first day's P&L.
-                # No calculator observed that -- each reads ``daily`` or a
-                # difference against the curve's own running max, and both are
-                # invariant under a constant shift -- so this is a coherence
-                # fix, not a number that moves.  A metric reading the curve's
-                # level (ending equity) would have been wrong.
+                # The period's own cumulative: its last value is the period's
+                # sum and it covers the same days as ``daily_period``; a rebase
+                # would describe days 2..n and contradict the row.
                 cum_period = daily_period.cumsum()
-                totals = summary.get_trade_totals(rows)
-
-                label_include = want.get(f"{label}_label_include")
-                metrics_row = compute_metrics_row(
-                    daily_period, cum_period, totals, summary.capital,
-                    label_include, annualization, summary, label,
-                )
-                for base_name, value in metrics_row.items():
-                    row[f"{base_name}_{label}"] = value
+                row.update(_metrics_for(pnl_label, daily_period, cum_period))
 
             if row:
                 rows_out.append((period, row))
@@ -152,21 +133,14 @@ class PeriodicMetricsReport(BaseReport):
             return {}
 
         total_row = {}
-        for label in ("gross", "net"):
-            if not needs[label]:
+        for pnl_label in ("gross", "net"):
+            if not labels_needed[pnl_label]:
                 continue
-            daily_full = daily_cache.get(label)
-            cum_full = cum_cache.get(label)
+            daily_full = daily_cache.get(pnl_label)
+            cum_full = cum_cache.get(pnl_label)
             if daily_full is None or daily_full.empty:
                 continue
-            totals = summary.get_trade_totals(rows)
-            label_include = want.get(f"{label}_label_include")
-            metrics_row = compute_metrics_row(
-                daily_full, cum_full, totals, summary.capital,
-                label_include, annualization, summary, label,
-            )
-            for base_name, value in metrics_row.items():
-                total_row[f"{base_name}_{label}"] = value
+            total_row.update(_metrics_for(pnl_label, daily_full, cum_full))
 
         df = pd.DataFrame([r for _, r in rows_out], index=[p for p, _ in rows_out])
         df.loc["total"] = total_row

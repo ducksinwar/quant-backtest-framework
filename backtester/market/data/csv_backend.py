@@ -115,10 +115,15 @@ class CsvBackend:
         including rows on days a calendar would call invalid.  Calendar
         masking and reindexing are orchestrated by ``DataFeed`` (§8.1), so a
         future ``SqlBackend`` can serve raw rows without duplicating that
-        logic.  A wrong dataset or a missing ticker degrades to ``None``, as
-        does a mapped ticker with no observations (missing/empty CSV).
+        logic.  An unknown dataset raises; a missing ticker degrades to
+        ``None``, as does a mapped ticker with no observations
+        (missing/empty CSV).
         """
-        if dataset != "eod_prices" or ticker is None:
+        if dataset != "eod_prices":
+            raise ValueError(
+                f"unknown dataset {dataset!r}; the only dataset is 'eod_prices'"
+            )
+        if ticker is None:
             return None
         return self._load_raw_csv(ticker)
 

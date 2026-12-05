@@ -24,8 +24,11 @@ class TestCsvBackend:
         assert len(series) > 0
         assert "2024-01-02" in series.index
 
-    def test_get_raw_series_unknown_dataset_returns_none(self, backend):
-        assert backend.get_raw_series("unknown_dataset", "SPY") is None
+    def test_get_raw_series_unknown_dataset_raises(self, backend):
+        # The backend is a dumb read, not a forgiving one: a dataset that does
+        # not exist is refused, while a missing ticker still degrades.
+        with pytest.raises(ValueError, match="unknown dataset"):
+            backend.get_raw_series("unknown_dataset", "SPY")
 
     def test_get_raw_series_ticker_none_returns_none(self, backend):
         assert backend.get_raw_series("eod_prices", None) is None

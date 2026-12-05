@@ -190,6 +190,32 @@ class TestCostModel:
         with pytest.raises(KeyError):
             model.compute_costs((record,), OrderMapping())
 
+    def test_a_filled_record_with_no_fills_for_the_order_is_refused(self):
+        order = _order("o1", "SPY", 100.0)
+        record = ExecutionGroupRecord(
+            order_group=OrderGroup(orders=(order,)),
+            date="2024-01-15",
+            outcome=ExecutionOutcome.FILLED,
+            probe_status={order.order_id: OrderOutcome.FILLED},
+            fills={},
+        )
+        mapping = _mapping([("o1", "a1", "t1", "s1")])
+        model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        # A FILLED record that names no fills cannot be costed at zero: the
+        # series would be understated and the workbook would show no sign.
+        with pytest.raises(ValueError, match="o1.*no fills"):
+            model.compute_costs((record,), mapping)
+
+    def test_an_ownership_edge_with_no_structure_is_refused(self):
+        order = _order("o1", "SPY", 100.0)
+        record = _record(order, (_fill("SPY", 100.0, 450.0),))
+        mapping = _mapping([("o1", "a1", "t1", None)])
+        model = CostModel({("equity", "spot"): EquityCostCalculator(bps=2.0)})
+        # ``OrderMapping`` permits an explicit ``None`` structure id; the cost
+        # has nowhere to land, so the order is refused rather than dropped.
+        with pytest.raises(ValueError, match="o1.*structure_id"):
+            model.compute_costs((record,), mapping)
+
     def test_calculator_is_keyed_by_the_tuple(self):
         order = _order("o1", "SPY", 100.0)
         record = _record(order, (_fill("SPY", 100.0, 450.0),))

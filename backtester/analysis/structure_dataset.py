@@ -71,11 +71,28 @@ def extract_structure_data(
                             f"(trade {trade.trade_id}) is missing "
                             f"entry_date; cannot align P&L."
                         )
-                    entry_idx = trading_days.index(entry_date)
+                    try:
+                        entry_idx = trading_days.index(entry_date)
+                    except ValueError:
+                        raise ValueError(
+                            f"structure {structure.structure_id} "
+                            f"(trade {trade.trade_id}) entered on "
+                            f"{entry_date}, which is not a trading day of "
+                            f"this run"
+                        ) from None
                     pnl_length = len(pnl_list)
 
                     if trade.exit_date is not None:
-                        trade_end_idx = trading_days.index(trade.exit_date)
+                        try:
+                            trade_end_idx = trading_days.index(trade.exit_date)
+                        except ValueError:
+                            raise ValueError(
+                                f"trade {trade.trade_id} exited on "
+                                f"{trade.exit_date}, which is not a trading "
+                                f"day of this run (structure "
+                                f"{structure.structure_id}'s P&L was being "
+                                f"aligned)"
+                            ) from None
                     else:
                         trade_end_idx = len(trading_days) - 1
 

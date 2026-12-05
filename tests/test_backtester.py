@@ -37,6 +37,7 @@ from backtester import (
     Order,
     OrderGroup,
     OrderLeg,
+    OrderMapping,
     OrderOutcome,
     OrderSide,
     PositionBook,
@@ -1344,7 +1345,7 @@ class TestUnwindShapeEquivalence:
         order_group = action_group_to_order_group(
             record.action_group, ctx, bt._order_mapping_builder,
         )
-        bt._dispatch_synthesized_order(
+        bt._dispatch_order_group(
             record, order_group, date, SimulatedExecution()
         )
         return record
@@ -1751,7 +1752,7 @@ class TestCommitPreconditionTripwire:
         order_group = action_group_to_order_group(
             record.action_group, ctx, bt._order_mapping_builder,
         )
-        bt._dispatch_synthesized_order(
+        bt._dispatch_order_group(
             record, order_group, "2024-01-02", SimulatedExecution()
         )
         return bt.active_trades[0]
@@ -3584,3 +3585,26 @@ class TestBacktesterStateIsReadOnly:
             )
         with pytest.raises(RuntimeError, match="is sealed"):
             bt.execution_log.append(None)
+
+    def test_an_empty_run_returns_an_empty_mapping(self, simple_csv):
+        bt = _orders_engine(
+            simple_csv, {}, start="2024-01-06", end="2024-01-07"
+        )
+
+        result = bt.run()
+
+        assert isinstance(result.order_mapping, OrderMapping)
+        assert result.order_mapping.ownership == ()
+        assert result.order_mapping.group_pairs == ()
+        # The property and the result are one object: an empty run is the same
+        # shape as a normal one, not a result-only mapping the engine cannot
+        # reach.
+        assert bt.order_mapping is result.order_mapping
+        # The field has no default any more: a result cannot omit the mapping.
+        with pytest.raises(TypeError):
+            BacktestResult(
+                trade_history=(),
+                trading_days=(),
+                active_trades=(),
+                last_processed_date="",
+            )

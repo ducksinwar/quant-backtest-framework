@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from backtester.market.contract import Contract
+from backtester.pipeline.instrument_lookup import require_asset_class_config
 from backtester.pipeline.orders import OrderGroup, OrderOutcome, OrderSide
 
 
@@ -164,12 +165,9 @@ class SimulatedExecution(ExecutionBackend):
         for leg in order.legs:
             asset_class = leg.contract.asset_class
             instrument = leg.contract.instrument
-            cfg = ctx.asset_class_configs.get((asset_class, instrument))
-            if cfg is None:
-                raise ValueError(
-                    f"Unknown instrument: asset_class={asset_class!r} "
-                    f"instrument={instrument!r}"
-                )
+            cfg = require_asset_class_config(
+                ctx.asset_class_configs, asset_class, instrument
+            )
             pricer = cfg.pricer
             completed = pricer.complete_contract(leg.contract, ctx.date)
             if completed.ticker != leg.contract.ticker:

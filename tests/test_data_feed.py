@@ -25,14 +25,22 @@ class TestDataFeed:
         assert len(series) > 0
         assert series.index[0] == "2024-01-02"
 
-    def test_get_series_unknown_dataset(self, data_feed):
-        series = data_feed.get_series("unknown", "2024-01-02", "2024-01-10", "SPY")
-        assert isinstance(series, pd.Series)
-        assert len(series) == 0
+    def test_get_series_unknown_dataset_raises(self, data_feed):
+        # A typo'd dataset names something that does not exist; it is not
+        # "no data", so it is refused rather than answered with an empty series.
+        with pytest.raises(ValueError, match="unknown dataset 'unknown'"):
+            data_feed.get_series("unknown", "2024-01-02", "2024-01-10", "SPY")
 
-    def test_get_value_unknown_dataset(self, data_feed):
-        val = data_feed.get_value("unknown_dataset", "2024-01-02", "SPY")
-        assert val is None
+    def test_get_value_unknown_dataset_raises(self, data_feed):
+        with pytest.raises(ValueError, match="unknown dataset"):
+            data_feed.get_value("unknown_dataset", "2024-01-02", "SPY")
+
+    def test_the_dataset_guard_fires_before_the_ticker_guard(self, data_feed):
+        # ``ticker is None`` is a legitimate "no value"; a dataset that does
+        # not exist is not.  Dataset first, so a missing ticker cannot mask a
+        # typo'd dataset.
+        with pytest.raises(ValueError, match="unknown dataset"):
+            data_feed.get_value("unknown_dataset", "2024-01-02", None)
 
     def test_get_value_ticker_none(self, data_feed):
         val = data_feed.get_value("eod_prices", "2024-01-02", None)
@@ -366,11 +374,12 @@ class TestLatestObservation:
             "eod_prices", "2024-01-05", "TEST"
         ) == (103.0, "2024-01-05")
 
-    def test_ticker_none_and_unknown_dataset_degrade(self, tmp_path):
+    def test_ticker_none_degrades_and_unknown_dataset_raises(self, tmp_path):
         feed = self._feed(tmp_path)
         assert feed.get_latest_observation(
             "eod_prices", "2024-01-05", None
         ) == (None, None)
-        assert feed.get_latest_observation(
-            "unknown", "2024-01-05", "TEST"
-        ) == (None, None)
+        # This is the sizing path: a typo'd dataset used to read as "no
+        # price", which a signal takes as a reason to skip the entry.
+        with pytest.raises(ValueError, match="unknown dataset 'unknown'"):
+            feed.get_latest_observation("unknown", "2024-01-05", "TEST")

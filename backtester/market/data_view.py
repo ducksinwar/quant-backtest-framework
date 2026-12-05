@@ -70,6 +70,22 @@ class DataView:
             raise ValueError(
                 "DataView.cutoff must be a non-empty ISO date string"
             )
+        # Normalise before comparing: ``_iso_day`` is this class's one date
+        # parser, and raw strings sort a timestamp *after* the bare date it
+        # starts with -- ``"2024-01-04" < "2024-01-04 23:00:00"`` -- so the
+        # guard below would pass and the view would expose the loop day.
+        try:
+            date = _iso_day(date)
+        except ValueError:
+            raise ValueError(
+                f"DataView.date {date!r} is not an ISO date"
+            ) from None
+        try:
+            cutoff = _iso_day(cutoff)
+        except ValueError:
+            raise ValueError(
+                f"DataView.cutoff {cutoff!r} is not an ISO date"
+            ) from None
         if cutoff >= date:
             raise ValueError(
                 f"DataView cutoff {cutoff!r} is not before the loop day "

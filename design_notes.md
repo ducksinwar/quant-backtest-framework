@@ -1160,7 +1160,7 @@ its (and the other plugins') reads.
       3. appends the returned groups to the **action-group log** (`action_group_id`, `emission_date` and one `action_id` per action are stamped at emission, group and actions in a single `replace`; the loop asserts the emission date is `T`);
       4. runs the **synthesis stage** over those records (`Synthesis(signal.synthesis_rules).run(records, ctx)`; §3.8) — a rule may only add groups, and the stage runs even on a day the signal emitted nothing;
       5. runs **order conversion** (§3.8), producing a `tuple[OrderGroup, ...]` — one OrderGroup per record, positionally aligned, with the count asserted immediately — each holding `Order` objects with their own `order_id`; conversion also writes ownership edges and the group pair into the run's `OrderMapping` builder;
-      6. for each record/OrderGroup pair **in order**, dispatches the group to the **execution seam** (`backtester/execution.py`) — the execute → append → finalize → commit ordering lives in one function, `_dispatch_synthesized_order`.
+      6. for each record/OrderGroup pair **in order**, dispatches the group to the **execution seam** (`backtester/execution.py`) — the execute → append → finalize → commit ordering lives in one function, `_dispatch_order_group`.
 
       - **No rejection path.**  A group either fills (and commits) or blocks at execution.  The group's `outcome` and `per_action_fill_status` are written once by `finalize`.  A missing price (no observation on that calendar-valid day) is a group outcome: the execution backend decides it, the engine writes one execution-group record `blocked(code="DATA_MISSING")` (plus the single warning) and does **not** commit to the book.  An order built but blocked is discarded before persistence — never added then removed.  The signal is responsible for not emitting on a closed market (§3.7).
       - *Implementation note:* the position book and trade-history snapshot are now built **every** day (the 5a rewrite removed the `requires_*` gates), an O(#trades) cost that is negligible at strategy trade counts.
@@ -1238,7 +1238,7 @@ its (and the other plugins') reads.
   - `last_processed_date: str` — the final date processed (empty string if no trading days).
   - `execution_log: tuple[ExecutionGroupRecord, ...]` — the run's execution records, each complete at construction.
   - `action_group_log: tuple[ActionGroupRecord, ...]` — the run's emitted action groups, one record each, finalized in place.
-  - `order_mapping: OrderMapping | None` — the frozen conversion sidecar.
+  - `order_mapping: OrderMapping` — the frozen conversion sidecar; an empty run returns an empty mapping.
   This single object is the durable output: it carries every trade and its positions, both logs' records (`action_group_log`, `execution_log`) and the `OrderMapping`. The caller passes `result.trade_history`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)`. Resuming a run from it is **not implemented**: `run()` resets its logs and book unconditionally, and a continuation needs the action log seeded into a fresh run so a signal's `ctx.action_group_log` sees the prior history (Phase 3 Task 2). The backtester itself has no dependency on the `Summary` or `CostModel`.
 
 - **No cost or summary logic inside the backtester.** Execution facts are recorded on the execution log but not costed; the `Summary` and `CostModel` are entirely external. This allows changing cost assumptions, FX rates, metric specs, or filtering rules without re‑running the simulation.
@@ -1327,13 +1327,16 @@ when an `fx_provider` is supplied, and passes both lists to the report tree;
 nothing is retained on `Summary`.  Per-structure inspection is the §3.11
 surface's job.
 
-**Cost gaps are silent today.**  `CostModel.compute_costs` skips an order in
-three places — no calculator for the `(asset_class, instrument)` key, no fills
-on the order, no `structure_id` from the `OrderMapping` (§3.13) — and
-`compute_cost` returns a plain `float`, so an understated cost series is
-indistinguishable from a complete one.  *Future (finding 1.5):* report a
-`cost_data_gaps` series (the date × structure rows where a skip occurred)
-alongside `cost` / `net`, so missing-cost days are visible instead of absorbed.
+**Cost gaps are refusals, not silences.**  `CostModel.compute_costs` refuses
+an order it cannot cost, in four places: no calculator for the
+`(asset_class, instrument)` pair; an order with no legs; a `FILLED` record
+that carries no fills for the order; an ownership edge with an explicit `None`
+structure id.  Each raises `ValueError` naming what it refused — the
+`order_id`, or the pair.  A `BLOCKED` group is still skipped: it has no costs
+by definition.  `compute_cost` still returns a plain `float`, but an
+understated series is now unreachable: either every filled order is costed or
+the run stops.  The `cost_data_gaps` series (finding 1.5) is retired with the
+skips — there is no silent gap left to report.
 
 - `output`: optional output configuration.  
   - `'format'`: `'excel'`, `'csv'`, or `'parquet'`.  
@@ -1395,9 +1398,9 @@ Rows are output in a single table in the fixed nesting order `leg → structure 
 - Instrument‑specific parameters (`Contract.params`) are automatically expanded into individual columns at the leg level, keeping the `Summary` completely asset‑agnostic.
 
 | `'hit_ratio'`     | Hit ratio over a configurable timeframe, computed per trade (by entry date), not per day. | `timeframe` (default `'yearly'`), `include` | When `include` is specified, it controls which columns are produced. Supported values: `'gross'`, `'net'`, `'total_trades'`. If omitted, all three are produced. `total_trades` shows the number of trades started in each period and the overall total. The output DataFrame is indexed by the time group (e.g., year) with an additional `"total"` row at the bottom that is the hit ratio computed across **all** trades (not the average of the group ratios). |
-| `'drawdown_table'`| Top N drawdowns with dates and underwater days. | `top_n` (default 10), `include` | Same `include` logic as `'hit_ratio'`: controls gross vs. net drawdowns. |
-| `'metrics'`       | Standard scalar metrics (Sharpe, Calmar, annualized return, max drawdown, return, hit ratio). | `include`, `annualization` (default 252) | `include` specifies which metrics to compute (e.g., `['sharpe','max_drawdown']`). Each metric can be requested in `'gross'` or `'net'` form by adding a suffix (e.g., `'sharpe_gross'`, `'sharpe_net'`). If `include` is omitted, all available metrics are produced in both gross and net versions.<br><br>**Always available:** `return_gross`, `return_net` — total gross/net P&L over the whole simulation period (absolute dollar value).<br>**When `capital` is provided:** `annualized_return_gross`, `annualized_return_net` — annualised return expressed as a percentage of capital; `return_pct_gross`, `return_pct_net` — total return as a percentage of capital; `max_drawdown_pct_gross`, `max_drawdown_pct_net` — max drawdown as a percentage of capital; `capital` — the capital value used for percentage computations. |
-| `'periodic_metrics'` | Periodic breakdown of the same scalar metrics as `'metrics'`, computed over configurable time periods. | `timeframe` (default `'yearly'`), `include`, `annualization` (default 252) | Same `include` groups as `'metrics'` (return, Sharpe, max drawdown, Calmar, and when `capital` is provided, annualized return, return_pct, max_drawdown_pct). Hit ratio is **not** included (see `'hit_ratio'` for that). The output DataFrame is indexed by the time period (e.g., year) with an additional `"total"` row at the bottom computed from the full simulation series. |
+| `'drawdown_table'`| Top N drawdowns with dates and underwater days. | `top_n` (default 10, integer ≥ 1), `include` | Same `include` logic as `'hit_ratio'`: controls gross vs. net drawdowns. |
+| `'metrics'`       | Standard scalar metrics (Sharpe, Calmar, annualized return, max drawdown, return, hit ratio). | `include`, `annualization` (default 252, integer 1–365) | `include` specifies which metrics to compute (e.g., `['sharpe','max_drawdown']`). Each metric can be requested in `'gross'` or `'net'` form by adding a suffix (e.g., `'sharpe_gross'`, `'sharpe_net'`). If `include` is omitted, all available metrics are produced in both gross and net versions.<br><br>**Always available:** `return_gross`, `return_net` — total gross/net P&L over the whole simulation period (absolute dollar value).<br>**When `capital` is provided:** `annualized_return_gross`, `annualized_return_net` — annualised return expressed as a percentage of capital; `return_pct_gross`, `return_pct_net` — total return as a percentage of capital; `max_drawdown_pct_gross`, `max_drawdown_pct_net` — max drawdown as a percentage of capital; `capital` — the capital value used for percentage computations. |
+| `'periodic_metrics'` | Periodic breakdown of the same scalar metrics as `'metrics'`, computed over configurable time periods. | `timeframe` (default `'yearly'`), `include`, `annualization` (default 252, integer 1–365) | Same `include` groups as `'metrics'` (return, Sharpe, max drawdown, Calmar, and when `capital` is provided, annualized return, return_pct, max_drawdown_pct). Hit ratio is **not** included (see `'hit_ratio'` for that). The output DataFrame is indexed by the time period (e.g., year) with an additional `"total"` row at the bottom computed from the full simulation series. |
 
 **Output format for `'by_underlying'`:**
 
@@ -1530,7 +1533,7 @@ summary = Summary(spec)
 
    2. **Aggregation and missing‑data handling:** Apply the `missing_data_mode` semantics defined earlier in this section (`'allow_partial'`, `'all_or_nothing'`, `'unaggregated'`). In `'all_or_nothing'` mode, a day on which any structure of a trade has genuine missing data reports zero for that trade; each structure's P&L for that day is carried into the next valid day by the cumsum‑drop‑diff, so the trade's total is re‑timed, not reduced. In this mode risk series (`*_ts`) are forward‑filled by `_apply_missing_masks`; under `allow_partial` they are zero‑filled by `get_daily_series`, a separate registered defect. That defect now fires only for **genuine local** gaps: an FX gap is bridged by the carried rate (step 4) and never reaches aggregation as `NaN`.
 
-  3. **Cost application:** The `CostModel.compute_costs()` returns a dictionary mapping `leg_id` to a per‑leg daily cost series, each in the leg’s local currency. For each leg in the trade history, the `Summary` uses the leg’s `leg_id` to look up the corresponding cost series and computes its local net P&L as `net_local = gross_local - cost_local` (with missing cost treated as zero).
+  3. **Cost application:** `CostModel.compute_costs()` returns a dictionary mapping `structure_id` to a per‑structure daily cost series, each in the structure's local currency. For each structure in the trade history, the `Summary` looks up that structure's cost series and computes its local net P&L as `net_local = gross_local - cost_local`. A structure with no entry costs zero; after §3.13 that happens only when no `CostModel` is configured at all, because a configured model either costs every filled order or raises.
 
   4. **Base‑currency conversion (if `fx_provider` provided):**  
      If `fx_provider` is not `None`, for each leg whose `currency` differs from `base_currency` (default USD):
@@ -1560,7 +1563,7 @@ The adjustment logic in `'all_or_nothing'` mode automatically handles any new ti
 - Series ending in `_ts` (the risk-measure time series) receive a forward‑fill on masked days.
 In `'allow_partial'` mode this pre-pass does not run.
 No changes to the `Summary` code are required when new decomposition or risk measures are added; only the pricer and backtester need to populate the new fields.
-A planned `cost_data_gaps` report will surface days where cost data was unavailable, complementing the existing warning.
+A `cost_data_gaps` report was planned to surface days where cost data was unavailable; it is retired — a cost gap is now a refusal in `compute_costs` (§3.10), so there is no silent gap left to surface.
 
 **Extending the Summary module:**
 
@@ -1829,11 +1832,13 @@ for record in records:                    # one per order group
         continue
     for order in record.order_group.orders:
         contract    = order.legs[0].contract
-        calculator  = calculators.get(              # unknown -> skipped
+        calculator  = calculators.get(              # unknown pair -> ValueError
             (contract.asset_class, contract.instrument)
         )
-        fills       = record.fills[order.order_id]   # empty -> skipped
-        structure   = mapping.structure_for_order(order.order_id)  # None -> skipped
+        fills       = record.fills.get(order.order_id, ())
+                                              # empty -> ValueError
+        structure   = mapping.structure_for_order(order.order_id)
+                                              # explicit None -> ValueError
         cost        = calculator.compute_cost(order.order_id, fills, data_feed)
         accumulate cost[record.date] under `structure`
 # return {structure_id: pd.Series(date -> cost).sort_index()}
@@ -1864,7 +1869,9 @@ structure's cost series from its gross P&L.
   shape the dispatcher uses, so the calculator is selected by both the broad
   class and the specific instrument.  Equity spot: a fixed bps on notional;
   options: e.g. a function of vega; swaps: e.g. a function of dv01.  An unknown
-  tuple is skipped (that order costs nothing).  Because the key comes from the
+  tuple raises: `compute_costs` refuses an order it cannot cost rather than
+  reporting it as free, and a calculator returning `0.0` is the explicit way to
+  say an instrument is free.  Because the key comes from the
   order's first leg, a combination quoted as one package would need the
   calculator chosen by structure composition — see the §3.7.1 deferral.
 - **Extensible from fixed to dynamic models.**  A calculator may take the

@@ -60,6 +60,7 @@ from backtester.pipeline.actions import (
     StructureSpec,
     TradeSpec,
 )
+from backtester.pipeline.instrument_lookup import require_asset_class_config
 from backtester.pipeline.orders import Order, OrderGroup, OrderLeg, OrderSide
 from backtester.pipeline.order_mapping import OrderMappingBuilder
 
@@ -176,13 +177,11 @@ def _new_order_leg(leg, ctx: AggregationContext) -> OrderLeg:
             "instrument reference lookup"
         )
     metadata = ctx.config.data_feed.get_instrument_metadata(spec.class_ticker)
-    key = (metadata["asset_class"], metadata["instrument"])
-    cfg = ctx.config.asset_class_configs.get(key)
-    if cfg is None:
-        raise ValueError(
-            f"Unknown instrument: asset_class={metadata['asset_class']!r} "
-            f"instrument={metadata['instrument']!r}"
-        )
+    cfg = require_asset_class_config(
+        ctx.config.asset_class_configs,
+        metadata["asset_class"],
+        metadata["instrument"],
+    )
     enriched = _spec_dict(spec, metadata)
     contract = cfg.pricer.resolve_instrument(enriched, trade_date=ctx.date)
     if contract is None:
@@ -271,7 +270,8 @@ def _unwind_orders(
             if action.size >= anchor:
                 raise ValueError(
                     f"partial-unwind size {action.size} must be less than "
-                    f"the anchor leg's current size {anchor}"
+                    f"the anchor leg's current size {anchor}; to close the "
+                    f"structure, send the same UNWIND without a size"
                 )
             legs = _delta_legs(structure, float(action.size), unwind=True)
         else:

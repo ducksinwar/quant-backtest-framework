@@ -39,8 +39,9 @@ class BacktestResult:
     #: One record per emitted action group (append order): the primary
     #: history surface, the twin of ``execution_log``.
     action_group_log: tuple[ActionGroupRecord, ...] = ()
-    #: The frozen conversion sidecar (ownership edges + group pairs).
-    order_mapping: OrderMapping | None = None
+    #: The frozen conversion sidecar (ownership edges + group pairs).  An
+    #: empty run returns a frozen empty mapping, never ``None``.
+    order_mapping: OrderMapping
 
 
 class Backtester:
@@ -131,6 +132,7 @@ class Backtester:
             # seal them before the result is built.
             self._action_group_log.freeze()
             self._execution_log.freeze()
+            self._order_mapping = self._order_mapping_builder.freeze()
             return BacktestResult(
                 trade_history=(),
                 trading_days=(),
@@ -138,7 +140,7 @@ class Backtester:
                 last_processed_date="",
                 execution_log=(),
                 action_group_log=(),
-                order_mapping=None,
+                order_mapping=self._order_mapping,
             )
 
         position_book = PositionBook()
@@ -192,7 +194,7 @@ class Backtester:
                 )
             self._validate_no_duplicate_structure_mods(order_groups)
             for record, order_group in zip(records, order_groups):
-                self._dispatch_synthesized_order(
+                self._dispatch_order_group(
                     record, order_group, T, execution_backend
                 )
 
@@ -253,7 +255,7 @@ class Backtester:
                     )
                 seen.add(structure_id)
 
-    def _dispatch_synthesized_order(
+    def _dispatch_order_group(
         self, action_record, order_group, date: str, execution_backend
     ) -> None:
         """Execute the group atomically, then commit.

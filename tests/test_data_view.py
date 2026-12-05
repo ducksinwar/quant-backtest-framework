@@ -84,6 +84,18 @@ class TestConstruction:
         with pytest.raises(ValueError):
             DataView(None, **kwargs)
 
+    def test_a_timestamp_loop_day_rejects_the_cutoff_it_starts_with(self):
+        # Raw string comparison put "2024-01-04" before "2024-01-04 23:00:00",
+        # so the guard passed and the view exposed the loop day.
+        with pytest.raises(ValueError, match="not before the loop day"):
+            _view(None, date="2024-01-04 23:00:00", cutoff="2024-01-04")
+
+    def test_a_non_iso_date_is_rejected_with_its_field_named(self):
+        with pytest.raises(ValueError, match=r"DataView\.date '2024-1-4'"):
+            _view(None, date="2024-1-4", cutoff="2024-01-03")
+        with pytest.raises(ValueError, match=r"DataView\.cutoff '2024-1-4'"):
+            _view(None, date="2024-01-04", cutoff="2024-1-4")
+
     def test_calendar_code_for_is_gone(self):
         # Scoping resolves the series' data calendar in the feed; there is
         # no per-view ticker -> code map any more.
@@ -221,6 +233,17 @@ class TestReferencePrice:
     def test_requires_a_feed(self):
         with pytest.raises(RuntimeError, match="no data feed"):
             _view(None).reference_price("TEST")
+
+    def test_a_typoed_dataset_raises_on_the_sizing_path(self, env):
+        # ``reference_price`` is the sizing read.  A typo'd dataset used to
+        # return ``(None, None)`` here, which a signal reads as "no price" and
+        # silently skips the entry.
+        view = DataView(
+            env, date=ANOMALY_LOOP_DAY, cutoff=ANOMALY_DAY,
+            dataset="eod_price",
+        )
+        with pytest.raises(ValueError, match="unknown dataset"):
+            view.reference_price("TEST")
 
 
 class TestReferencePriceMaskedSeries:

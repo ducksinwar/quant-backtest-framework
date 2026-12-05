@@ -21,7 +21,9 @@ class DataFeed:
         self, dataset: str, date: str, ticker: str = None, **params
     ) -> float | None:
         if dataset != "eod_prices":
-            return None
+            raise ValueError(
+                f"unknown dataset {dataset!r}; the only dataset is 'eod_prices'"
+            )
         if ticker is None:
             return None
         # Calendar first: an unmapped ticker is a configuration error and must
@@ -52,7 +54,9 @@ class DataFeed:
         **params,
     ) -> pd.Series:
         if dataset != "eod_prices":
-            return pd.Series(dtype=float)
+            raise ValueError(
+                f"unknown dataset {dataset!r}; the only dataset is 'eod_prices'"
+            )
         if ticker is None:
             return pd.Series(dtype=float)
         code = self._backend.get_series_calendar(ticker)
@@ -108,7 +112,11 @@ class DataFeed:
         method returns the later row.  This is a deliberate choice for
         robustness.
         """
-        if dataset != "eod_prices" or ticker is None:
+        if dataset != "eod_prices":
+            raise ValueError(
+                f"unknown dataset {dataset!r}; the only dataset is 'eod_prices'"
+            )
+        if ticker is None:
             return None, None
 
         code = self._backend.get_series_calendar(ticker)

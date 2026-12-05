@@ -103,6 +103,31 @@ class OneOf(ConfigValue):
 
 
 @dataclass(frozen=True)
+class Int(ConfigValue):
+    """An integer, optionally bounded.  ``bool`` is not an integer here."""
+
+    minimum: int | None = None
+    maximum: int | None = None
+
+    def check(self, report_name, key, value, where):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"{report_name}.{key} at {where} must be an int, got "
+                f"{type(value).__name__}"
+            )
+        if self.minimum is not None and value < self.minimum:
+            raise ValueError(
+                f"{report_name}.{key} at {where} must be at least "
+                f"{self.minimum}, got {value!r}"
+            )
+        if self.maximum is not None and value > self.maximum:
+            raise ValueError(
+                f"{report_name}.{key} at {where} must be at most "
+                f"{self.maximum}, got {value!r}"
+            )
+
+
+@dataclass(frozen=True)
 class SubReports(ConfigValue):
     """A non-empty mapping of report name to that report's own config."""
 
@@ -120,11 +145,3 @@ class SubReports(ConfigValue):
 
     def children(self, value):
         return value.items() if isinstance(value, dict) else ()
-
-
-@dataclass(frozen=True)
-class Unchecked(ConfigValue):
-    """Accepted, not validated.  Declares a hole rather than leaving one."""
-
-    def check(self, report_name, key, value, where):
-        return None

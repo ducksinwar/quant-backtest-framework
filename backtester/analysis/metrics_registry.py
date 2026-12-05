@@ -38,6 +38,28 @@ def split_metric_label(item: str) -> tuple[str, str | None]:
     return base, suffix
 
 
+def _max_drawdown(cumulative) -> float:
+    """The deepest decline from a running peak, opening balance included.
+
+    ``cumulative`` starts at the first day's own value, so read alone its
+    first observation is also its first running max and the first day's
+    move can never be a drawdown.  A drawdown is measured from a peak, and
+    the account's opening level is one, so the series is read with a
+    leading 0.  That is the difference between "fell from where the period
+    started" and "fell from its first close".
+
+    Empty input returns NaN, matching ``Series.min()`` on an empty
+    drawdown.  NaN *inside* a non-empty series propagates here, where
+    ``Series.min()`` would skip it; unreachable today, because both series
+    builders ``fillna(0.0)`` before cumulating.
+    """
+    values = np.asarray(cumulative, dtype=float)
+    if values.size == 0:
+        return float("nan")
+    values = np.concatenate(([0.0], values))
+    return float((values - np.maximum.accumulate(values)).min())
+
+
 class BaseMetricCalculator(ABC):
     @abstractmethod
     def compute(
@@ -76,10 +98,7 @@ class SharpeCalculator(BaseMetricCalculator):
 
 class MaxDrawdownCalculator(BaseMetricCalculator):
     def compute(self, summary, label, context, annualization):
-        cumulative = context["cumulative"]
-        running_max = cumulative.cummax()
-        drawdown = cumulative - running_max
-        return float(drawdown.min())
+        return _max_drawdown(context["cumulative"])
 
 
 class MaxDrawdownPctCalculator(BaseMetricCalculator):
@@ -89,11 +108,7 @@ class MaxDrawdownPctCalculator(BaseMetricCalculator):
             raise ValueError(
                 f"MaxDrawdownPctCalculator requires capital to be set; got {capital!r}"
             )
-        cumulative = context["cumulative"]
-        running_max = cumulative.cummax()
-        drawdown = cumulative - running_max
-        mdd = float(drawdown.min())
-        return mdd / capital * 100
+        return _max_drawdown(context["cumulative"]) / capital * 100
 
 
 class AnnualizedReturnCalculator(BaseMetricCalculator):
@@ -109,14 +124,10 @@ class AnnualizedReturnCalculator(BaseMetricCalculator):
 
 class CalmarCalculator(BaseMetricCalculator):
     def compute(self, summary, label, context, annualization):
-        daily = context["daily"]
-        cumulative = context["cumulative"]
-        running_max = cumulative.cummax()
-        drawdown = cumulative - running_max
-        mdd = float(drawdown.min())
+        mdd = _max_drawdown(context["cumulative"])
         if mdd == 0:
             return 0.0
-        return float(daily.mean() * annualization / abs(mdd))
+        return float(context["daily"].mean() * annualization / abs(mdd))
 
 
 class HitRatioCalculator(BaseMetricCalculator):

@@ -30,6 +30,13 @@ class BaseReport(ABC):
         ignores the rest -- ``dataset.base`` is the converted view,
         ``by_underlying`` is the one report that also reads ``dataset.local``,
         and ``dataset.fx`` is ``None`` wherever no conversion happened.
+
+        ``report_config`` arrives validated by
+        ``backtester.analysis.spec_validation``: a report reads the keys its
+        ``config_schema`` declares and assumes their types.  It must not
+        re-validate them.  ``build`` is called by ``Summary``, and by
+        ``ByUnderlyingReport`` for its sub-reports; it is never called by users,
+        assumes a validated config, and is not a supported entry point.
         """
         ...
 
