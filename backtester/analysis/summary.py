@@ -6,7 +6,7 @@ import pandas as pd
 
 from backtester.analysis.base_currency import build_base_structure_data
 from backtester.analysis.missing_data import apply_missing_masks, missing_masks
-from backtester.analysis.report_writer import write_results
+from backtester.analysis.report_writer import validate_output_spec, write_results
 from backtester.analysis.reports._registry import REPORTS
 from backtester.analysis.spec_validation import validate_spec
 from backtester.analysis.structure_dataset import (
@@ -83,6 +83,8 @@ class Summary:
         self._aligned_fx_factors: dict[str, pd.Series] = {}
         self._capital = None
         self._output = snapshot.get("output")
+        if self._output is not None:
+            validate_output_spec(self._output)
         # Run-scoped state, declared here so a Summary is constructible -- and
         # inspectable -- before its first generate().  generate() reassigns
         # every one of them; that assignment is the per-run reset, not the

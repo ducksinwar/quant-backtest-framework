@@ -44,10 +44,22 @@ class DrawdownTableReport(BaseReport):
         return results
 
     @staticmethod
-    def _compute_drawdown_table_from_cum(
-        cumulative: pd.Series, top_n: int
-    ) -> pd.DataFrame | None:
-        running_max = cumulative.cummax()
+    def _compute_drawdown_table_from_cum(cumulative: pd.Series, top_n: int
+                                        ) -> pd.DataFrame | None:
+        """The top *top_n* drawdown episodes of a cumulative P&L series.
+
+        The account's opening level is a peak: the series starts at the first
+        day's own value, so read alone its first observation is also its first
+        running max and the first day's move can never be a drawdown.  The
+        running max is therefore floored at 0, the convention
+        ``metrics_registry._max_drawdown`` uses.  For a series that starts at 0
+        the floor never binds.  For one that starts negative -- a net curve,
+        whose first day carries cost -- it binds exactly while every value so
+        far is negative, which also means the episodes inside that stretch
+        merge into one: the floor keeps ``drawdown`` negative across a local
+        recovery, so no episode closes until the curve first reaches 0.
+        """
+        running_max = cumulative.cummax().clip(lower=0)
         drawdown = cumulative - running_max
 
         underwater = drawdown < 0

@@ -132,24 +132,20 @@ def extract_structure_data(
                 raise ValueError(
                     f"structure {structure.structure_id} has no legs"
                 )
-            if not leg_series:
-                gross = pd.Series(dtype=float)
-            else:
-                lengths = {len(series) for series in leg_series}
-                if len(lengths) > 1:
+            lengths = {len(series) for series in leg_series}
+            if len(lengths) > 1:
+                raise ValueError(
+                    f"leg P&L series lengths differ in structure "
+                    f"{structure.structure_id} (trade {trade.trade_id})"
+                )
+            gross = leg_series[0].copy()
+            for series in leg_series[1:]:
+                if not series.index.equals(gross.index):
                     raise ValueError(
-                        f"leg P&L series lengths differ in structure "
+                        f"leg P&L indexes differ in structure "
                         f"{structure.structure_id} (trade {trade.trade_id})"
                     )
-                gross = leg_series[0].copy()
-                for series in leg_series[1:]:
-                    if not series.index.equals(gross.index):
-                        raise ValueError(
-                            f"leg P&L indexes differ in structure "
-                            f"{structure.structure_id} "
-                            f"(trade {trade.trade_id})"
-                        )
-                    gross = gross + series
+                gross = gross + series
 
             first = structure.legs[0]
             cost_series = cost_map.get(

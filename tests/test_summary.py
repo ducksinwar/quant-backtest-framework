@@ -27,6 +27,7 @@ from backtester import (
 )
 from backtester.analysis.metrics_registry import compute_metrics_row
 from backtester.analysis.missing_data import apply_missing_masks, missing_masks
+from backtester.analysis.reports import DrawdownTableReport
 from backtester.analysis.structure_dataset import extract_structure_data
 from backtester.pipeline.execution_log import ExecutionGroupLog
 
@@ -466,6 +467,35 @@ class TestSummarySpecValidation:
     def test_a_non_dict_report_config_is_rejected(self):
         with pytest.raises(TypeError, match="trade_summary"):
             Summary({"reports": {"trade_summary": "yes"}})
+
+    def test_an_output_spec_that_is_not_a_dict_is_refused(self):
+        with pytest.raises(TypeError, match="output spec"):
+            Summary({"output": "excel"})
+
+    def test_an_unknown_output_spec_key_is_refused(self):
+        with pytest.raises(ValueError, match="unknown output spec key"):
+            Summary({"output": {"format": "csv", "fmt": "csv"}})
+
+    def test_an_unknown_output_format_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match="unknown output format") as exc:
+            Summary({"output": {"format": "json"}})
+        assert "json" in str(exc.value)
+
+    def test_an_empty_output_spec_is_refused(self):
+        with pytest.raises(ValueError, match="output spec is empty"):
+            Summary({"output": {}})
+
+    def test_output_none_disables_output(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            "backtester.analysis.summary.write_results",
+            lambda *args, **kwargs: calls.append(args),
+        )
+        summary = Summary({"output": None})
+
+        _generate(summary, [], None, trading_days=[])
+
+        assert calls == []
 
     def test_a_valid_nested_spec_is_accepted(self):
         Summary({
@@ -1101,6 +1131,67 @@ class TestSummaryDrawdownTable:
 
         assert "drawdown_table_gross" in result
         assert "drawdown_table_net" in result
+
+    def test_the_first_episode_is_measured_from_the_opening_level(self):
+        cum = pd.Series([-10.0, -15.0, 5.0], index=["d0", "d1", "d2"])
+
+        df = DrawdownTableReport._compute_drawdown_table_from_cum(cum, 10)
+
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["peak"] == 0.0
+        assert row["drawdown"] == -15.0
+        assert row["trough"] == -15.0
+        assert row["underwater_days"] == 3
+        assert row["start"] == "d0"
+        assert row["end"] == "d2"
+        assert row["trough_date"] == "d1"
+
+    def test_pre_zero_episodes_merge_into_the_opening_one(self):
+        cum = pd.Series(
+            [-10.0, -5.0, -15.0, -3.0, -20.0, 5.0],
+            index=["d0", "d1", "d2", "d3", "d4", "d5"],
+        )
+
+        df = DrawdownTableReport._compute_drawdown_table_from_cum(cum, 10)
+
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["start"] == "d0"
+        assert row["end"] == "d5"
+        assert row["peak"] == 0.0
+        assert row["trough"] == -20.0
+        assert row["drawdown"] == -20.0
+        assert row["underwater_days"] == 6
+        assert row["trough_date"] == "d4"
+
+    def test_episodes_are_ranked_and_cut_at_top_n(self):
+        cum = pd.Series(
+            [0.0, -10.0, -5.0, 20.0, 15.0, 40.0],
+            index=["d0", "d1", "d2", "d3", "d4", "d5"],
+        )
+
+        df = DrawdownTableReport._compute_drawdown_table_from_cum(cum, 1)
+
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["drawdown"] == -10.0
+        assert row["peak"] == 0.0
+        assert row["underwater_days"] == 4
+        assert row["start"] == "d0"
+        assert row["end"] == "d3"
+
+    def test_a_trailing_underwater_episode_is_closed_at_the_last_day(self):
+        cum = pd.Series([0.0, -10.0, -2.0], index=["d0", "d1", "d2"])
+
+        df = DrawdownTableReport._compute_drawdown_table_from_cum(cum, 10)
+
+        assert len(df) == 1
+        row = df.iloc[0]
+        assert row["drawdown"] == -10.0
+        assert row["peak"] == 0.0
+        assert row["end"] == "d2"
+        assert row["underwater_days"] == 3
 
 
 class TestSummaryByUnderlying:
