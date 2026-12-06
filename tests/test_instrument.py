@@ -80,7 +80,7 @@ class TestContract:
             ticker=Ticker("SPY"),
             asset_class="equity",
         )
-        with pytest.raises(Exception):
+        with pytest.raises(dataclasses.FrozenInstanceError):
             c.ticker = "QQQ"
 
     def test_futures_contract(self):

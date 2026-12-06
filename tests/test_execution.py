@@ -275,3 +275,25 @@ class TestExecutionGroupRecordConstruction:
         )
         assert pickle.loads(pickle.dumps(record)) == record
         assert copy.deepcopy(record) == record
+
+
+class TestProbeTickerGuard:
+    """A pricer may complete a contract, but not into a different instrument."""
+
+    def test_a_changed_ticker_is_refused(self):
+        class _ReticketingPricer(_StubPricer):
+            def complete_contract(self, contract, date):
+                return Contract(
+                    class_ticker=ClassTicker("OTHER"),
+                    ticker=Ticker("OTHER"),
+                    asset_class="equity",
+                )
+
+        pricer = _ReticketingPricer({"SPY": 100.0})
+
+        with pytest.raises(
+            RuntimeError, match="complete_contract changed",
+        ):
+            SimulatedExecution().execute_group(
+                _new_group([_leg("SPY", 5)]), _ctx(pricer)
+            )

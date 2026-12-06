@@ -1,18 +1,21 @@
 import os
+from pathlib import Path
 
 import pandas as pd
 import pytest
 from backtester import CsvBackend, ClassTicker
 
+_REPO_ROOT = Path(__file__).parents[1]
+
 
 @pytest.fixture
 def backend():
-    return CsvBackend(base_dir="market_data")
+    return CsvBackend(base_dir=str(_REPO_ROOT / "market_data"))
 
 
 @pytest.fixture
 def test_backend():
-    return CsvBackend(base_dir="tests/test_data")
+    return CsvBackend(base_dir=str(Path(__file__).parent / "test_data"))
 
 
 class TestCsvBackend:
@@ -139,8 +142,9 @@ class TestCsvBackendHolidays:
         assert test_backend.get_holiday_dates("EXTRA_COLS") is holidays
 
     def test_cache_is_not_shared_between_instances(self):
-        first = CsvBackend(base_dir="tests/test_data")
-        second = CsvBackend(base_dir="tests/test_data")
+        test_data = str(Path(__file__).parent / "test_data")
+        first = CsvBackend(base_dir=test_data)
+        second = CsvBackend(base_dir=test_data)
         assert first.get_holiday_dates("US") == second.get_holiday_dates("US")
         assert first.get_holiday_dates("US") is not second.get_holiday_dates("US")
 

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from backtester import ALL_CODE, CsvBackend, DataFeed, ClassTicker
@@ -5,15 +7,15 @@ from backtester import ALL_CODE, CsvBackend, DataFeed, ClassTicker
 
 @pytest.fixture
 def data_feed():
-    backend = CsvBackend(base_dir="market_data")
+    # Anchored on this file: the base directory never comes from the CWD.
+    backend = CsvBackend(base_dir=str(Path(__file__).parents[1] / "market_data"))
     return DataFeed(backend)
 
 
 class TestDataFeed:
     def test_get_value_returns_a_price(self, data_feed):
         val = data_feed.get_value("eod_prices", "2024-01-02", "SPY")
-        assert isinstance(val, float)
-        assert val > 0
+        assert val == 458.8092041015625
 
     def test_get_value_returns_none_for_missing(self, data_feed):
         val = data_feed.get_value("eod_prices", "1980-01-01", "SPY")
@@ -62,7 +64,8 @@ class TestDataFeedHolidays:
     """``DataFeed.get_holiday_dates`` delegates like every other dataset."""
 
     def test_delegates_to_backend(self, data_feed):
-        # This fixture's base_dir is "market_data", whose US.csv starts in 2000.
+        # This fixture's base_dir is the repo's market_data, whose US.csv
+        # starts in 2000.
         holidays = data_feed.get_holiday_dates("US")
         assert isinstance(holidays, frozenset)
         assert "2000-01-17" in holidays

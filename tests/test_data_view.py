@@ -22,7 +22,7 @@ ANOMALY_PREV = "2013-08-13"
 #: A loop day right after it (2013-08-15 is a Thursday).
 ANOMALY_LOOP_DAY = "2013-08-15"
 
-MARKET_DATA_DIR = Path(__file__).resolve().parents[1] / "market_data"
+from support import MARKET_DATA_DIR
 
 
 @pytest.fixture
@@ -343,6 +343,7 @@ class TestTrailingGap:
     or not (MARKET_DATA_DIR / "holidays" / "HK.csv").exists(),
     reason="repo market_data fixtures are not present",
 )
+@pytest.mark.integration
 class TestRealAnomalousDay:
     """The regression that motivated 'get_series never filters by calendar'."""
 

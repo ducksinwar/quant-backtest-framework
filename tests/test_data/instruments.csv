@@ -1,2 +1,3 @@
 class_ticker,underlying,asset_class,instrument,currency,multiplier,tradable_calendar
 SPY,SPY,equity,spot,USD,1.0,US
+0005.HK,0005.HK,equity,spot,HKD,1.0,HK
