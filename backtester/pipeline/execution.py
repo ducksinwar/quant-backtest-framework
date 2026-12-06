@@ -183,10 +183,6 @@ class SimulatedExecution(ExecutionBackend):
                     price=price,
                 )
             )
-        if len(fills) != len(order.legs):
-            raise RuntimeError(
-                f"order {order.order_id!r} fill count does not match its legs"
-            )
         return tuple(fills)
 
 
