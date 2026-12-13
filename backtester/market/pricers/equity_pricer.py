@@ -1,3 +1,4 @@
+from backtester.market.contract import LegInput
 from backtester.market.pricers.base_pricer import BasePricer
 
 
@@ -15,8 +16,8 @@ class EquityPricer(BasePricer):
         """Spot equity exposes no additive measure; returns ``{}``."""
         return {}
 
-    def resolve_instrument(self, leg_dict: dict, trade_date: str):
-        return self._build_contract(leg_dict)
+    def resolve_instrument(self, leg: LegInput, trade_date: str):
+        return self._build_contract(leg)
 
     def pricing_inputs(self, contract, date: str) -> dict[str, float] | None:
         return {}

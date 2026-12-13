@@ -1,50 +1,27 @@
 from abc import ABC, abstractmethod
 
-from backtester.pipeline.actions import CONTRACT_SPEC_KEYS, LEG_DICT_INFRA_KEYS
-from backtester.market.identifiers import ClassTicker, Ticker
-from backtester.market.contract import Contract
+from backtester.market.contract import Contract, LegInput
 
 
 class BasePricer(ABC):
-    #: Leg-dict keys that never become ``Contract.params``: the contract's own
-    #: named fields plus the engine's plumbing keys.  Derived from the actions
-    #: vocabulary instead of restated, so a key added to ``CONTRACT_SPEC_KEYS``
-    #: cannot silently start leaking into ``params``.
-    #:
-    #: ``tags`` is the one key the two vocabularies disagree on, so it is *not*
-    #: in the infra set: ``ContractSpec.params`` rejects it, and a leg dict the
-    #: converter builds therefore cannot carry it into ``Contract.params``.
-    _INFRA_KEYS = frozenset(CONTRACT_SPEC_KEYS) | (LEG_DICT_INFRA_KEYS - {"tags"})
+    def _build_contract(self, leg: LegInput) -> Contract:
+        """Copy a resolved leg into a Contract.
 
-    def _build_contract(self, resolved: dict) -> Contract:
-        """Wrap the resolved leg dict at the dict -> object boundary.
-
-        All five identity fields are direct-indexed, because a resolved leg
-        dict always carries them and a ``.get`` default would silently stamp
-        fabricated identity -- ``asset_class`` of ``"equity"``, ``multiplier``
-        of ``1.0``, ``currency`` of ``"USD"`` -- onto an instrument whose
-        reference row never said so.  A missing key is a resolver bug and must
-        fail here as ``KeyError`` instead of five layers later.
-
-        ``underlying`` is the one exception: it may legitimately be absent,
-        because ``Contract`` self-heals it to the instrument ticker.  It is
-        read with ``.get`` and **no** default, so "not supplied" stays
-        distinguishable from "supplied as ``None``".
+        No key filtering: identity and terms arrive as separate fields, so
+        there is nothing to subtract.  Every field is read directly -- a
+        default here would stamp fabricated identity onto an instrument whose
+        reference row never said so.
         """
-        params = {
-            k: v for k, v in resolved.items() if k not in self._INFRA_KEYS
-        }
-        kwargs = {
-            "class_ticker": ClassTicker(resolved["class_ticker"]),
-            "ticker": Ticker(resolved["ticker"]),
-            "asset_class": resolved["asset_class"],
-            "underlying": resolved.get("underlying"),
-            "instrument": resolved["instrument"],
-            "multiplier": resolved["multiplier"],
-            "currency": resolved["currency"],
-            "params": params,
-        }
-        return Contract(**kwargs)
+        return Contract(
+            class_ticker=leg.class_ticker,
+            ticker=leg.ticker,
+            asset_class=leg.asset_class,
+            underlying=leg.underlying,
+            instrument=leg.instrument,
+            multiplier=leg.multiplier,
+            currency=leg.currency,
+            params=leg.params,
+        )
 
     @abstractmethod
     def price(self, contract: Contract, date: str) -> float | None:
@@ -66,9 +43,9 @@ class BasePricer(ABC):
 
     @abstractmethod
     def resolve_instrument(
-        self, leg_dict: dict, trade_date: str
+        self, leg: LegInput, trade_date: str
     ) -> Contract | None:
-        """Resolve ``ContractSpec`` intent into a possibly-partial contract.
+        """Resolve a leg's terms into a possibly-partial contract.
 
         ``trade_date`` is the **trade date (T)** -- the anchor for calendar and
         settlement arithmetic (a ``1M`` tenor matures one month from T).  It is

@@ -14,6 +14,7 @@ from backtester import (
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
+    LegInput,
     LegState,
     Order,
     OrderGroup,
@@ -37,11 +38,11 @@ class _StubPricer:
         self.completion_calls.append(contract.ticker)
         return contract
 
-    def resolve_instrument(self, leg_dict, trade_date):
+    def resolve_instrument(self, leg: LegInput, trade_date):
         return Contract(
-            class_ticker=ClassTicker(leg_dict.get("class_ticker", "")),
-            ticker=Ticker(leg_dict.get("ticker", "")),
-            asset_class=leg_dict.get("asset_class", "equity"),
+            class_ticker=leg.class_ticker,
+            ticker=leg.ticker,
+            asset_class=leg.asset_class,
         )
 
     def price(self, contract, date):
@@ -95,7 +96,7 @@ class TestExecutionBackendInterface:
             def risk_measures(self, contract, date, measures):
                 return {}
 
-            def resolve_instrument(self, leg_dict, trade_date):
+            def resolve_instrument(self, leg: LegInput, trade_date):
                 return Contract(
                     class_ticker=ClassTicker("X"),
                     ticker=Ticker("X"),

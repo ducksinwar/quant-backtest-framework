@@ -2,14 +2,10 @@
 
 ``market`` -> ``book`` -> ``pipeline`` -> ``signals`` -> ``engine`` ->
 ``analysis``, top depending on bottom: a module may import downward or
-sideways within its own layer, never upward.  There is exactly one exception,
-and it is structural rather than accidental:
-``market/pricers/base_pricer.py`` reads the leg-key vocabulary
-(``CONTRACT_SPEC_KEYS`` / ``LEG_DICT_INFRA_KEYS``) from ``pipeline/actions.py``.
-That vocabulary has three owners (``Contract``, ``LegState``, engine plumbing)
-and no single ``market`` module owns it, so it stays where the action schema
-lives.  Nothing else inside the package imports ``pricers/``, so the edge
-exists only because of where the directory sits.
+sideways within its own layer, never upward.  There is no exception: the
+runtime import graph carries no upward edge at all.  A module that needs a
+name from a layer above it takes the value as an argument -- a pricer receives
+a ``LegInput`` and never reads the action schema to describe its own input.
 
 The scan covers **module bodies, class bodies and function/method bodies**
 (``try`` and ``with`` blocks included), so a deferred import inside a method --
@@ -36,12 +32,6 @@ import backtester
 
 #: Bottom to top: a module may import a layer at or below its own rank.
 LAYERS = ("market", "book", "pipeline", "signals", "engine", "analysis")
-
-#: The single permitted upward edge, as ``(importer, imported)``.
-PRICER_EXCEPTION = (
-    "backtester.market.pricers.base_pricer",
-    "backtester.pipeline.actions",
-)
 
 #: Node types whose bodies are walked: a nested body is still the same module.
 _BODY_NODES = (
@@ -152,8 +142,7 @@ def test_layers_are_a_permission_order():
     assert root_importers == [], (
         f"internal modules must not import the package root: {root_importers}"
     )
-    assert upward == {PRICER_EXCEPTION}, (
+    assert upward == set(), (
         "the layer order is only as real as its edges; unexpected upward "
-        f"imports: {sorted(upward - {PRICER_EXCEPTION})}, missing: "
-        f"{sorted({PRICER_EXCEPTION} - upward)}"
+        f"imports: {sorted(upward)}"
     )

@@ -45,6 +45,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING
 
+from backtester.market.contract import LegInput
 from backtester.pipeline.actions import (
     Action,
     ActionGroup,
@@ -132,29 +133,27 @@ def _action_to_orders(
 # --- content (NEW) ------------------------------------------------------
 
 
-def _spec_dict(spec, metadata: dict) -> dict:
-    """The ``ContractSpec`` -> ``resolve_instrument`` leg-dict mapping.
+def _leg_input(spec, metadata) -> LegInput:
+    """The ``ContractSpec`` -> pricer hand-off.
 
-    Identity fields are authoritative from **reference data**; the spec's own
+    Identity is authoritative from **reference data**: the spec's own
     ``asset_class`` / ``instrument`` / ``currency`` / ``multiplier`` are
-    advisory hints and are ignored.  Both identifiers come from the spec --
-    ``class_ticker`` and ``ticker`` -- because the metadata lookup key is not
-    part of the returned row.  They cross the pricer boundary as plain
-    strings.  Spec ``params`` come last; their reserved keys cannot collide
-    with the named fields.
+    advisory hints and are ignored.  Both identifiers come from the spec,
+    because the metadata lookup key is not part of the returned row.  The
+    spec's terms travel separately, so no key has to be classified as
+    identity, plumbing or term on the way in -- and a reserved key cannot
+    reach ``params``, because ``ContractSpec`` refuses one at construction.
     """
-    out = {
-        "class_ticker": spec.class_ticker.value,
-        "ticker": spec.ticker.value,
-        "asset_class": metadata["asset_class"],
-        "instrument": metadata["instrument"],
-        "underlying": metadata["underlying"],
-        "currency": metadata["currency"],
-        "multiplier": metadata["multiplier"],
-    }
-    for key, value in spec.params:
-        out[key] = value
-    return out
+    return LegInput(
+        class_ticker=spec.class_ticker,
+        ticker=spec.ticker,
+        asset_class=metadata["asset_class"],
+        underlying=metadata["underlying"],
+        instrument=metadata["instrument"],
+        multiplier=metadata["multiplier"],
+        currency=metadata["currency"],
+        params=dict(spec.params),
+    )
 
 
 def _new_order_leg(leg, ctx: AggregationContext) -> OrderLeg:
@@ -177,8 +176,10 @@ def _new_order_leg(leg, ctx: AggregationContext) -> OrderLeg:
         metadata["asset_class"],
         metadata["instrument"],
     )
-    enriched = _spec_dict(spec, metadata)
-    contract = cfg.pricer.resolve_instrument(enriched, trade_date=ctx.date)
+    leg_input = _leg_input(spec, metadata)
+    contract = cfg.pricer.resolve_instrument(
+        leg_input, trade_date=ctx.date
+    )
     if contract is None:
         raise ValueError(
             f"pricer could not resolve instrument for ticker "

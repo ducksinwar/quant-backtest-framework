@@ -36,7 +36,7 @@ from backtester.book.trade import Trade
 from backtester.engine.backtester import BacktestResult, Backtester
 from backtester.engine.config import AssetClassConfig, BacktestConfig
 from backtester.market.calendar_provider import ALL_CODE, CalendarProvider
-from backtester.market.contract import Contract
+from backtester.market.contract import Contract, LegInput
 from backtester.market.data.csv_backend import CsvBackend
 from backtester.market.data.data_feed import DataFeed
 from backtester.market.data.typed_providers.equity_price_provider import (
@@ -98,6 +98,7 @@ __all__ = [
     "EquityPriceProvider",
     "EquityPricer",
     "FxRateProvider",
+    "LegInput",
     "Ticker",
     # book
     "Contract",

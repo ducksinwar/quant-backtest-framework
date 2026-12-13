@@ -32,6 +32,7 @@ from backtester import (
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
+    LegInput,
     LegSpec,
     LegState,
     Order,
@@ -212,12 +213,12 @@ class _RiskPricer:
         self._gappy = gappy
         self._calls = 0
 
-    def resolve_instrument(self, leg_dict, trade_date):
+    def resolve_instrument(self, leg: LegInput, trade_date):
         return Contract(
-            class_ticker=ClassTicker(leg_dict["class_ticker"]),
-            ticker=Ticker(leg_dict["ticker"]),
-            asset_class="equity",
-            multiplier=leg_dict["multiplier"],
+            class_ticker=leg.class_ticker,
+            ticker=leg.ticker,
+            asset_class=leg.asset_class,
+            multiplier=leg.multiplier,
         )
 
     def price(self, contract, date):

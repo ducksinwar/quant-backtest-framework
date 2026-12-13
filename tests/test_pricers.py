@@ -1,7 +1,15 @@
+from dataclasses import fields
 from unittest.mock import MagicMock
 
 import pytest
-from backtester import ClassTicker, Ticker, Contract, BasePricer, EquityPricer
+from backtester import (
+    BasePricer,
+    ClassTicker,
+    Contract,
+    EquityPricer,
+    LegInput,
+    Ticker,
+)
 
 
 class TestBasePricer:
@@ -16,6 +24,17 @@ class TestBasePricer:
 
         with pytest.raises(TypeError):
             PartialPricer()
+
+
+class TestLegInputShape:
+    def test_leg_input_and_contract_carry_the_same_fields(self):
+        """The pricer's input deliberately restates Contract's fields, so
+        a field added to one and not the other is fabrication waiting to
+        happen: the missing side would take its default instead of a
+        value."""
+        assert {f.name for f in fields(Contract)} == {
+            f.name for f in fields(LegInput)
+        }
 
 
 class TestEquityPricer:
@@ -59,45 +78,45 @@ class TestEquityPricer:
         assert result == {}
 
     def test_resolve_instrument_pass_through(self, pricer):
-        leg_dict = {
-            "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-            "asset_class": "equity", "instrument": "spot",
-            "multiplier": 1.0, "currency": "USD",
-        }
-        result = pricer.resolve_instrument(leg_dict, "2024-01-15")
+        leg = LegInput(
+            class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+            asset_class="equity", underlying="SPY", instrument="spot",
+            multiplier=1.0, currency="USD", params={"strike": 100.0},
+        )
+        result = pricer.resolve_instrument(leg, "2024-01-15")
         assert isinstance(result, Contract)
         assert result.ticker == Ticker("SPY")
         assert result.asset_class == "equity"
-        assert "size" not in result.params
+        assert result.multiplier == 1.0
+        assert result.currency == "USD"
+        assert dict(result.params) == {"strike": 100.0}
 
     def test_resolve_instrument_preserves_extra_keys(self, pricer):
-        leg_dict = {
-            "class_ticker": "0700.HK", "ticker": "0700.HK",
-            "size": 1000, "asset_class": "equity", "instrument": "spot",
-            "multiplier": 1.0, "currency": "HKD",
-        }
-        result = pricer.resolve_instrument(leg_dict, "2024-01-15")
+        leg = LegInput(
+            class_ticker=ClassTicker("0700.HK"), ticker=Ticker("0700.HK"),
+            asset_class="equity", underlying="0700.HK", instrument="spot",
+            multiplier=1.0, currency="HKD",
+            params={"tenor": "1M", "strike": 400.0},
+        )
+        result = pricer.resolve_instrument(leg, "2024-01-15")
         assert isinstance(result, Contract)
         assert result.ticker == Ticker("0700.HK")
         assert result.currency == "HKD"
         assert result.multiplier == 1.0
+        assert dict(result.params) == {"tenor": "1M", "strike": 400.0}
+        assert list(result.params) == ["tenor", "strike"]
 
     def test_complete_contract_is_a_noop_by_default(self, pricer, contract):
         assert pricer.complete_contract(contract, "2024-01-15") is contract
 
-    def test_underlying_and_instrument_are_infrastructure_keys(self):
+    def test_underlying_and_instrument_become_contract_fields(self):
         pricer = EquityPricer(MagicMock())
         c = pricer.resolve_instrument(
-            {
-                "class_ticker": "SPY",
-                "ticker": "SPY",
-                "asset_class": "equity",
-                "underlying": "SPY",
-                "instrument": "spot",
-                "multiplier": 1.0,
-                "currency": "USD",
-                "size": 100,
-            },
+            LegInput(
+                class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+                asset_class="equity", underlying="SPY", instrument="spot",
+                multiplier=1.0, currency="USD", params={},
+            ),
             "2024-01-15",
         )
         assert c.underlying == "SPY"
@@ -105,44 +124,22 @@ class TestEquityPricer:
         assert "underlying" not in c.params
         assert "instrument" not in c.params
 
-    def test_tags_and_cost_leg_are_no_longer_infrastructure_keys(self):
-        # After the restructure the leg dict is built from ``ContractSpec``,
-        # which carries neither field; a stray one now reaches params.
-        pricer = EquityPricer(MagicMock())
-        c = pricer.resolve_instrument(
-            {
-                "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-                "asset_class": "equity", "instrument": "spot",
-                "multiplier": 1.0, "currency": "USD",
-            },
-            "2024-01-15",
-        )
-        assert "tags" not in c.params
-        assert "cost_leg" not in c.params
-
-    def test_a_missing_identity_field_is_a_key_error(self):
-        # No fabricated identity: a resolved leg dict that omits one of the
-        # four stamped fields fails here, not five layers downstream.
-        # ``underlying`` is the exception -- ``Contract`` self-heals it.
-        pricer = EquityPricer(MagicMock())
-        for missing in ("asset_class", "instrument", "multiplier", "currency"):
-            leg_dict = {
-                "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-                "asset_class": "equity", "instrument": "spot",
-                "multiplier": 1.0, "currency": "USD",
-            }
-            del leg_dict[missing]
-            with pytest.raises(KeyError):
-                pricer.resolve_instrument(leg_dict, "2024-01-15")
+    def test_a_string_identifier_is_refused(self):
+        with pytest.raises(TypeError):
+            LegInput(
+                class_ticker="SPY", ticker=Ticker("SPY"),
+                asset_class="equity", underlying="SPY", instrument="spot",
+                multiplier=1.0, currency="USD", params={},
+            )
 
     def test_a_missing_underlying_self_heals(self):
         pricer = EquityPricer(MagicMock())
         c = pricer.resolve_instrument(
-            {
-                "class_ticker": "SPY", "ticker": "SPY", "size": 100,
-                "asset_class": "equity", "instrument": "spot",
-                "multiplier": 1.0, "currency": "USD",
-            },
+            LegInput(
+                class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+                asset_class="equity", underlying=None, instrument="spot",
+                multiplier=1.0, currency="USD", params={},
+            ),
             "2024-01-15",
         )
         assert c.underlying == "SPY"

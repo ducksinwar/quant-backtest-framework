@@ -31,6 +31,7 @@ from backtester import (
     ExecutionGroupRecord,
     ExecutionOutcome,
     LegFill,
+    LegInput,
     LegSnapshot,
     LegSpec,
     LegState,
@@ -315,11 +316,11 @@ class TestBacktesterDataAvailability:
         data_feed = DataFeed(backend)
 
         class GappyPricer:
-            def resolve_instrument(self, leg_dict, trade_date):
+            def resolve_instrument(self, leg: LegInput, trade_date):
                 return Contract(
-                    class_ticker=ClassTicker(leg_dict["class_ticker"]),
-                    ticker=Ticker(leg_dict["ticker"]),
-                    asset_class="equity",
+                    class_ticker=leg.class_ticker,
+                    ticker=leg.ticker,
+                    asset_class=leg.asset_class,
                 )
 
             def price(self, contract, date):
@@ -603,11 +604,11 @@ class TestBacktesterPricingInputsNanPadding:
             def __init__(self):
                 self._call_count = 0
 
-            def resolve_instrument(self, leg_dict, trade_date):
+            def resolve_instrument(self, leg: LegInput, trade_date):
                 return Contract(
-                    class_ticker=ClassTicker(leg_dict["class_ticker"]),
-                    ticker=Ticker(leg_dict["ticker"]),
-                    asset_class="equity",
+                    class_ticker=leg.class_ticker,
+                    ticker=leg.ticker,
+                    asset_class=leg.asset_class,
                 )
 
             def price(self, contract, date):
@@ -675,11 +676,11 @@ class TestBacktesterOrderRejectionWarning:
         data_feed = DataFeed(backend)
 
         class GappyPricer:
-            def resolve_instrument(self, leg_dict, trade_date):
+            def resolve_instrument(self, leg: LegInput, trade_date):
                 return Contract(
-                    class_ticker=ClassTicker(leg_dict["class_ticker"]),
-                    ticker=Ticker(leg_dict["ticker"]),
-                    asset_class="equity",
+                    class_ticker=leg.class_ticker,
+                    ticker=leg.ticker,
+                    asset_class=leg.asset_class,
                 )
 
             def price(self, contract, date):
@@ -899,11 +900,11 @@ class TestBacktesterExecutionSeam:
         data_feed = DataFeed(backend)
 
         class GappyPricer:
-            def resolve_instrument(self, leg_dict, trade_date):
+            def resolve_instrument(self, leg: LegInput, trade_date):
                 return Contract(
-                    class_ticker=ClassTicker(leg_dict["class_ticker"]),
-                    ticker=Ticker(leg_dict["ticker"]),
-                    asset_class="equity",
+                    class_ticker=leg.class_ticker,
+                    ticker=leg.ticker,
+                    asset_class=leg.asset_class,
                 )
 
             def price(self, contract, date):

@@ -1,4 +1,10 @@
-"""Instrument identity: ``Contract``, the immutable resolved product record."""
+"""Instrument identity: the resolved record and the pricer's input type.
+
+``Contract`` is the immutable resolved product record: the identity the
+converter stamps from reference data.  ``LegInput`` is what a pricer
+receives -- that identity plus the spec's terms -- so a pricer never has
+to import the action schema to describe its own arguments.
+"""
 
 from dataclasses import dataclass, field
 from typing import Mapping
@@ -83,4 +89,37 @@ class Contract:
     def __post_init__(self):
         if self.underlying is None:
             object.__setattr__(self, "underlying", self.ticker.value)
+        object.__setattr__(self, "params", _FrozenParams(self.params))
+
+
+@dataclass(frozen=True, kw_only=True)
+class LegInput:
+    """What a pricer receives: resolved identity plus the spec's terms.
+
+    ``market`` owns this type because it is the pricer's input, and a pricer
+    must not import the action schema to describe its own arguments.
+
+    It restates ``Contract``'s fields rather than taking a partial
+    ``Contract``, because the input carries intent terms -- a tenor, a delta --
+    that a ``Contract`` may never hold; a test pins the two field sets equal.
+
+    The seven identity fields are stamped from reference data at
+    conversion; the spec's advisory hints do not reach them.  ``params``
+    carries the spec's terms, which a pricer may resolve -- a tenor into a
+    maturity date -- and must not forward as intent.
+    """
+    class_ticker: ClassTicker
+    ticker: Ticker
+    asset_class: str
+    underlying: str | None
+    instrument: str
+    multiplier: float
+    currency: str
+    params: Mapping[str, object]
+
+    def __post_init__(self):
+        if not isinstance(self.class_ticker, ClassTicker):
+            raise TypeError("LegInput.class_ticker must be a ClassTicker")
+        if not isinstance(self.ticker, Ticker):
+            raise TypeError("LegInput.ticker must be a Ticker")
         object.__setattr__(self, "params", _FrozenParams(self.params))

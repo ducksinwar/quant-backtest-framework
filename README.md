@@ -4,7 +4,7 @@ A rigorous, production‑grade backtesting and validation engine for systematic 
 
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Phase](https://img.shields.io/badge/phase-2A%20%2B%20Task%205-blue)
+![Phase](https://img.shields.io/badge/phase-2%20%2B%20Task%206-blue)
 
 ## Motivation
 
@@ -19,7 +19,7 @@ With five years as a head of quant at a hedge fund, I know what separates a back
 - **Abstract pricer layer** – equities today, with clean interfaces ready for options / futures / FX.  
 - **Transaction cost separation** – costs are computed post‑simulation from the execution log plus `OrderMapping`; change cost assumptions without re‑running the backtest.  
 - **Standard performance reports** – equity curve, trade summary, scalar metrics, periodic metrics, hit ratio, drawdown table, and per‑underlying breakdowns, with optional capital‑based percentage figures.  
-- **Modular, well‑documented code** with 579 unit tests – easy to extend with new instruments or signals.
+- **Modular, well‑documented code** with 905 unit tests – easy to extend with new instruments or signals.
 
 ## Architecture
 
@@ -36,62 +36,30 @@ The framework is built around a daily event loop:
 
 Everything is fully decoupled – you can swap a pricer, change the cost model, or add a new report without touching the backtester loop.
 
-A complete class‑level specification is maintained in [design_notes.md](design_notes.md).
+A complete class‑level specification is maintained in [ARCHITECTURE.md](ARCHITECTURE.md). Settled decisions, with the alternatives that lost, are recorded in [DECISIONS.md](DECISIONS.md).
 
 ## Project Structure
-```markdown
-backtester/
-    data/
-        data_feed.py            # DataFeed with swappable backends
-        csv_backend.py          # CSV backend implementation
-        typed_providers/        # Equity price + FX rate providers (Vol/rate/forward curve: future)
-    identifiers.py              # ClassTicker / Ticker typed identifiers
-    instruments.py              # Contract and LegState
-    strategy_structure.py       # Atomic leg grouping (position state)
-    pricers/
-        base_pricer.py          # Abstract BasePricer
-        equity_pricer.py        # EquityPricer (Phase 1)
-    signals/
-        base_signal.py          # BaseSignal abstract class
-        sma_crossover.py        # SMA crossover example
-    trade.py                    # Trade class
-    position_book.py            # T‑1 read model: the position book and its snapshot nodes
-    actions.py                  # Action schema (LegSpec/StructureSpec/TradeSpec/Action/ActionGroup)
-    orders.py                   # Order schema (Order/OrderLeg/OrderSide/OrderGroup/OrderOutcome)
-    order_mapping.py            # Frozen ownership edges + action/order group pairs
-    action_group_log.py         # Append‑only action-group log
-    data_view.py                # T‑1‑clamped market‑data view handed to signals
-    synthesis.py                # Synthesis stage (rules that may only add groups)
-    order_conversion.py         # ActionGroup → order conversion (one OrderGroup per record)
-    execution.py                # Execution seam (ExecutionBackend / SimulatedExecution / ExecutionGroupRecord)
-    execution_log.py            # Append‑only execution-group log (stores the record it is handed)
-    backtest_engine.py          # Daily loop orchestrator
-    calendar_provider.py        # Trading‑day calendars (union simulation calendar)
-    summary.py                  # Thin data coordinator
-    cost_model.py               # Transaction cost computation
-    metrics_registry.py         # Pluggable BaseMetricCalculator registry
-    reports/
-        __init__.py             # REPORTS dict + re‑exports
-        _base.py                # BaseReport ABC
-        equity_curve.py         # EquityCurveReport
-        trade_summary.py        # TradeSummaryReport
-        metrics.py              # MetricsReport
-        periodic_metrics.py     # PeriodicMetricsReport
-        hit_ratio.py            # HitRatioReport
-        drawdown_table.py       # DrawdownTableReport
-        by_underlying.py        # ByUnderlyingReport
-examples/
-    sma_crossover_example.py    # End‑to‑end example
-market_data/
-    <TICKER>_eod.csv            # Daily adjusted closes (date, close)
-    holidays/<CODE>.csv         # Holiday calendars (header `date`, YYYY-MM-DD rows)
-    instruments.csv             # Instrument reference (identity + tradable calendar)
-    series_meta.csv             # Per-series data calendar (ticker, calendar)
-tests/
-    test_calendar_provider.py   # CalendarProvider unit tests
-    test_data/holidays/         # Committed holiday fixtures
-design_notes.md                 # Full architectural specification
-```
+
+`backtester/` is six layers, listed bottom‑up. A module may import downward or
+sideways within its own layer, never upward, with one documented exception
+(`market/pricers/base_pricer.py` → `pipeline/actions.py`, the leg‑key
+vocabulary). `tests/test_architecture.py` enforces the order on the import graph.
+
+- **`market/`** (rank 1) – instrument identity, calendars, the data feed and its
+  backends and typed providers, and the pricers.
+- **`book/`** (rank 2) – position state: legs, structures, trades, and the T‑1
+  read model.
+- **`pipeline/`** (rank 3) – the action schema and its logs, synthesis, order
+  conversion, and the execution seam.
+- **`signals/`** (rank 4) – the signal interface and the SMA crossover example.
+- **`engine/`** (rank 5) – configuration, daily P&L, risk, commit, and the loop
+  with its result object.
+- **`analysis/`** (rank 6) – the structure dataset, base‑currency conversion,
+  the cost model, the summary, and the report registry.
+
+`examples/` holds an end‑to‑end script; `market_data/` holds local CSVs and is
+gitignored apart from the committed fixtures.
+
 ## Installation
 
 1. Clone the repository:
@@ -153,14 +121,14 @@ See `examples/sma_crossover_example.py` for a complete, working template.
 
 ## Design Notes
 
-The full design specification – every class, its methods, and the validation methodology – is in [design_notes.md](design_notes.md).  
+The full design specification – every class, its methods, and the validation methodology – is in [ARCHITECTURE.md](ARCHITECTURE.md). Settled decisions, with the alternatives that were rejected, are in [DECISIONS.md](DECISIONS.md).  
 If you’re evaluating this project as a hiring manager, that file will give you a detailed view of the system’s depth and my approach to rigorous quant research.
 
 ## Testing
 ```bash
 pytest
 ```
-608 unit tests cover `Contract`/`LegState`, `DataFeed`, `Pricers`, `Trade`, `StrategyStructure`, `CostModel`, `Backtester`, `CalendarProvider`, `Summary`, `Signals`, the action/synthesis pipeline, and the execution seam.
+905 unit tests cover `Contract`/`LegState`, `DataFeed`, `Pricers`, `Trade`, `StrategyStructure`, `CostModel`, `Backtester`, `CalendarProvider`, `Summary`, `Signals`, the action/synthesis pipeline, and the execution seam.
 
 ## Contributing
 
@@ -168,7 +136,7 @@ This is primarily a personal research tool, but pull requests are welcome. Pleas
 
 ## License
 
-MIT – see the `LICENSE` file for details.
+MIT.
 
 ## Author
 

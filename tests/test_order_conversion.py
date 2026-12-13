@@ -26,6 +26,7 @@ from backtester import (
     ClassTicker,
     Contract,
     ContractSpec,
+    LegInput,
     LegSnapshot,
     LegSpec,
     LegState,
@@ -43,6 +44,7 @@ from backtester import (
 )
 from backtester.pipeline.order_mapping import OrderMappingBuilder
 from backtester.pipeline.order_conversion import (
+    _leg_input,
     action_group_to_order_group,
     build_order_groups,
 )
@@ -54,29 +56,17 @@ STRUCTURE_ID = "S1"
 # --- pricer / config stubs ---------------------------------------------
 
 
-_INFRA = {
-    "class_ticker",
-    "ticker",
-    "asset_class",
-    "multiplier",
-    "currency",
-    "underlying",
-    "instrument",
-}
-
-
 class _Pricer:
-    def resolve_instrument(self, leg_dict, trade_date):
-        params = {k: v for k, v in leg_dict.items() if k not in _INFRA}
+    def resolve_instrument(self, leg: LegInput, trade_date):
         return Contract(
-            class_ticker=ClassTicker(leg_dict["class_ticker"]),
-            ticker=Ticker(leg_dict["ticker"]),
-            asset_class=leg_dict.get("asset_class", "equity"),
-            underlying=leg_dict.get("underlying"),
-            instrument=leg_dict.get("instrument", "spot"),
-            multiplier=leg_dict.get("multiplier", 1.0),
-            currency=leg_dict.get("currency", "USD"),
-            params=params,
+            class_ticker=leg.class_ticker,
+            ticker=leg.ticker,
+            asset_class=leg.asset_class,
+            underlying=leg.underlying,
+            instrument=leg.instrument,
+            multiplier=leg.multiplier,
+            currency=leg.currency,
+            params=leg.params,
         )
 
 
@@ -90,9 +80,9 @@ class _RecordingPricer(_Pricer):
     def __init__(self):
         self.trade_dates = []
 
-    def resolve_instrument(self, leg_dict, trade_date):
+    def resolve_instrument(self, leg: LegInput, trade_date):
         self.trade_dates.append(trade_date)
-        return super().resolve_instrument(leg_dict, trade_date)
+        return super().resolve_instrument(leg, trade_date)
 
 
 #: Authoritative reference rows for the converter's metadata lookup.
@@ -803,6 +793,39 @@ def test_unknown_instrument_fails_loud():
     ctx.config.asset_class_configs.pop(("equity", "spot"))
     with pytest.raises(ValueError, match="Unknown instrument"):
         _convert(group, ctx)
+
+
+class TestLegInput:
+    def test_leg_input_splits_identity_from_terms(self):
+        """Conversion, not the pricer, decides what is identity and what is a
+        term: the seven fields come from the reference row, and `params` is
+        exactly the spec's terms, in order, with no plumbing key added."""
+        spec = ContractSpec(
+            class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY"),
+            asset_class="option",
+            params=(("strike", 5000), ("expiry", "2025-12-19")),
+        )
+        metadata = _StubFeed().get_instrument_metadata(spec.class_ticker)
+        leg = _leg_input(spec, metadata)
+        assert spec.asset_class != metadata["asset_class"]  # hint ignored
+        assert leg.class_ticker == spec.class_ticker
+        assert leg.ticker == spec.ticker
+        assert leg.asset_class == metadata["asset_class"]
+        assert leg.underlying == metadata["underlying"]
+        assert leg.instrument == metadata["instrument"]
+        assert leg.multiplier == metadata["multiplier"]
+        assert leg.currency == metadata["currency"]
+        assert dict(leg.params) == {"strike": 5000, "expiry": "2025-12-19"}
+        assert list(leg.params) == ["strike", "expiry"]
+
+    def test_leg_input_requires_every_stamped_field(self):
+        spec = ContractSpec(
+            class_ticker=ClassTicker("SPY"), ticker=Ticker("SPY")
+        )
+        metadata = _StubFeed().get_instrument_metadata(spec.class_ticker)
+        del metadata["currency"]
+        with pytest.raises(KeyError, match="currency"):
+            _leg_input(spec, metadata)
 
 
 class TestResolveInstrumentAnchor:
