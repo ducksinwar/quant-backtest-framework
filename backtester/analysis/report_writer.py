@@ -29,6 +29,9 @@ def _write_excel(results: dict, path: str) -> None:
                 f"the Excel sheet name {sheet_name!r}; rename one of them"
             )
         taken[sheet_name] = name
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with pd.ExcelWriter(path) as writer:
         for name, df in results.items():
             df.to_excel(writer, sheet_name=safe[name])

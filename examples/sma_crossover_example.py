@@ -1,5 +1,22 @@
-import os
+"""End-to-end 20/50-day SMA crossover example.
+
+Runs the strategy on SPY, QQQ, 2800.HK and SXRT.DE from 2000 to 2025 over
+the union of the US, HK and DE calendars, converts P&L to USD, prints the
+metrics, equity curve and the first 10 trade summary rows, and writes
+``results/backtest_results.xlsx``.  Run it from the repository root with::
+
+    python examples/sma_crossover_example.py
+
+The script puts the repository root on ``sys.path`` before importing
+``backtester``, so it also runs from any directory and works from a fresh
+clone before ``pip install -e .``.
+"""
+
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 from backtester import (
     AssetClassConfig,
@@ -16,6 +33,9 @@ from backtester import (
     Summary,
 )
 from backtester.signals.sma_crossover import SMACrossoverSignal
+
+DATA_DIR = ROOT / "market_data"
+RESULTS_PATH = ROOT / "results" / "backtest_results.xlsx"
 
 
 def _make_sma_filter(threshold: float = 1.0):
@@ -41,19 +61,18 @@ def _make_sma_filter(threshold: float = 1.0):
 
 
 def main():
-    csv_path = os.path.join("market_data", "SPY_eod.csv")
-    if not os.path.exists(csv_path):
-        print(f"Error: {csv_path} not found.")
+    csv_path = DATA_DIR / "SPY_eod.csv"
+    if not csv_path.exists():
+        print(f"Error: {csv_path} not found.", file=sys.stderr)
         sys.exit(1)
 
     # 1. Data backend and feed
-    backend = CsvBackend(base_dir="market_data")
+    backend = CsvBackend(base_dir=str(DATA_DIR))
     data_feed = DataFeed(backend)
 
     # 2. Typed provider + pricer.  The pricer does no calendar work: calendars
-    #    are reference data (market_data/instruments.csv and series_meta.csv),
-    #    applied by the DataFeed's masked series and the signal's tradability
-    #    gate.
+    #    come from reference data behind the backend, applied by the DataFeed's
+    #    masked series and the signal's tradability gate.
     provider = EquityPriceProvider(data_feed)
     equity_pricer = EquityPricer(provider)
 
@@ -126,7 +145,7 @@ def main():
                 },
             },
         },
-        "output": {"format": "excel", "path": "results/backtest_results.xlsx"},
+        "output": {"format": "excel", "path": str(RESULTS_PATH)},
     }
 
     capital = len(tickers) * notional
@@ -165,11 +184,10 @@ def main():
         # Print trade summary
         if "trade_summary" in results:
             ts = results["trade_summary"]
-            print("\n--- Trade Summary ---")
-            print(ts.to_string(index=False))
+            print(f"\n--- Trade Summary (first 10 of {len(ts)} rows) ---")
+            print(ts.head(10).to_string(index=False))
 
-
-    print("\nPhase 1 end-to-end example ran successfully.")
+        print(f"\nWrote {RESULTS_PATH.relative_to(ROOT).as_posix()}.")
 
 
 if __name__ == "__main__":

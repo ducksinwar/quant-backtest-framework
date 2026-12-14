@@ -46,6 +46,19 @@ def test_excel_writes_one_sheet_per_report(tmp_path):
     assert pd.ExcelFile(path).sheet_names == list(results)
 
 
+def test_excel_creates_the_output_directory(tmp_path, monkeypatch):
+    df = pd.DataFrame([{"x": 1}])
+    path = tmp_path / "new" / "out.xlsx"
+    write_results({"equity_curve": df}, {"format": "excel", "path": str(path)})
+
+    assert path.exists()
+    assert pd.ExcelFile(path).sheet_names == ["equity_curve"]
+
+    monkeypatch.chdir(tmp_path)
+    write_results({"equity_curve": df}, {"format": "excel", "path": "bare.xlsx"})
+    assert (tmp_path / "bare.xlsx").exists()
+
+
 def test_the_format_defaults_to_csv(tmp_path):
     results = {"a": pd.DataFrame([{"x": 1}])}
     write_results(results, {"path": str(tmp_path / "out")})

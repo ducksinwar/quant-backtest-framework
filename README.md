@@ -29,8 +29,9 @@ One loop day is four steps: mark the book and write P&L, emit and then execute, 
 ```bash
 git clone https://github.com/ducksinwar/quant-backtest-framework.git
 cd quant-backtest-framework
-conda create -n backtest python=3.12 pandas numpy matplotlib pyyaml pytest -y
+conda create -n backtest python=3.12 pandas numpy matplotlib pyyaml pytest openpyxl -y
 conda activate backtest
+pip install -e .
 pytest
 python examples/sma_crossover_example.py
 ```
@@ -44,7 +45,7 @@ Total transaction cost: $7,907.73
 
 ## Testing
 
-907 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and two test classes are marked integration and read the committed fixtures under `market_data/`.
+908 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and two test classes are marked integration and read the committed fixtures under `market_data/`.
 
 ## Roadmap
 
