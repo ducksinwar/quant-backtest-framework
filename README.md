@@ -1,144 +1,72 @@
 # Quant Backtest Framework
 
-A rigorous, production‑grade backtesting and validation engine for systematic trading strategies.
+An event-driven engine for systematic strategy research. One code path runs the loop: a strategy states what it wants, that intent becomes orders, one seam decides whether they trade, and the position record is updated from the fill. A live adapter would replace only that execution backend.
+
+One loop day is four steps: mark the book and write P&L, emit and then execute, measure risk, move to the next day.
 
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Phase](https://img.shields.io/badge/phase-2%20%2B%20Task%206-blue)
 
-## Motivation
+## Status
 
-I built this framework because I believe systematic trading deserves honest research.  
-With five years as a head of quant at a hedge fund, I know what separates a backtest that looks good on paper from one that survives live trading. This project is built to that production‑grade standard: every strategy must survive **purged walk‑forward cross‑validation** and a **deflated Sharpe ratio reality check** before it ever touches live capital.
+- Equity spot is the only instrument priced end to end. The contract and pricer shapes already carry futures, options, FX forwards and swaps; none of them is priced.
+- P&L decomposition is not built. The risk step collects measures and no calculator consumes them.
+- Purged walk-forward validation and the deflated Sharpe ratio (DSR) check are not built.
+- A live broker adapter is not built: the seam exists, and only `SimulatedExecution` implements it.
+- A SQL backend and point-in-time data are not built.
 
-## Key Features
+## Design decisions
 
-- **Event‑driven daily loop** with one‑day‑lagged signal execution – no look‑ahead bias.  
-- **Stateless signals** – signals derive positional awareness from immutable portfolio snapshots, making them fully reproducible and trivially extendable.  
-- **Swappable data backends** – a `DataFeed` fronts a pluggable backend (CSV today); adding SQL or multi‑source data later requires no strategy‑code changes.  
-- **Abstract pricer layer** – equities today, with clean interfaces ready for options / futures / FX.  
-- **Transaction cost separation** – costs are computed post‑simulation from the execution log plus `OrderMapping`; change cost assumptions without re‑running the backtest.  
-- **Standard performance reports** – equity curve, trade summary, scalar metrics, periodic metrics, hit ratio, drawdown table, and per‑underlying breakdowns, with optional capital‑based percentage figures.  
-- **Modular, well‑documented code** with 905 unit tests – easy to extend with new instruments or signals.
+- **One decision point at the execution seam.** Everything before the seam states what a strategy wants; everything after records what happened. A group of orders fills whole or blocks whole, and there is no check stage on the strategy side, so a missing price is a data outcome with one log record, not a rejected order. See [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer).
+- **A vintage boundary.** The decision side reads at or before T-1 and execution alone owns T; a strategy reads prices through a window that refuses a later date. See [D-014](DECISIONS.md#d-014-vintage-boundary).
+- **Stateless strategies.** A strategy holds no position in memory; each call re-derives what it owns from the position record. A new date range or a walk-forward fold therefore starts with no strategy state to save or restore. See [BaseSignal](ARCHITECTURE.md#basesignal).
+- **Events are stored, totals are derived.** Cost and base-currency conversion are computed after the run from the execution log and the ownership mapping, so a different cost model or base currency re-derives the reports without re-running the simulation. See [D-013](DECISIONS.md#d-013-cost-derives-from-the-execution-log), [D-006](DECISIONS.md#d-006-currency-conversion-is-post-processing).
+- **Extension rides on interfaces.** A new report or metric is a registered class, a new data vendor or execution venue is a swapped backend class, and a new instrument is reference rows and a price file, plus a pricing module only for an instrument type the package does not price yet. The package is six layers that may only import downward; the layer table is in [Layers](ARCHITECTURE.md#layers), and a test fails on any upward edge. See [D-020](DECISIONS.md#d-020-no-module-imports-upward-at-runtime).
+- **Nothing fails quietly.** Missing reference data stops the run at the read; a missing price appends a gap and holds the last mark, so the move is carried to the next valid day; an order that cannot be costed is refused rather than charged at zero. See [D-025](DECISIONS.md#d-025-missing-reference-data-raises-missing-market-data-degrades), [D-003](DECISIONS.md#d-003-a-missing-price-appends-nan-and-holds-the-mark).
 
-## Architecture
+## Quick start
 
-The framework is built around a daily event loop:
-
-**Data → Pricer → Signal → ActionGroup → Synthesis → OrderGroup → Execution seam → Backtester/Book → Summary & Cost Model**
-
-- **DataFeed** abstracts all data access (CSV today, SQL tomorrow).  
-- **Pricers** value instruments via an immutable `Contract` and supply greeks for P&L decomposition.  
-- **Signals** are stateless, emit `ActionGroup` objects (not orders), read market data only through a T-1-clamped `DataView`, and suppress emission on a closed market (`is_tradable`); the loop then runs the synthesis stage and the execution seam. Anything assigned to `BacktestConfig.signal` must expose `synthesis_rules` (`BaseSignal` supplies the empty default, so a bare callable signal is no longer sufficient).  
-- **Backtester** computes daily P&L, executes orders, and records all lifecycle events.  
-- **CostModel** turns the execution log into a per‑structure cost series; the **Summary** is a thin data coordinator that dispatches report generation through a pluggable `BaseReport` registry, with individual metrics computed by reusable `BaseMetricCalculator` classes.  
-- **FX conversion** – a post‑processing step inside `Summary` (`FxRateProvider` wraps the `DataFeed`), consolidating multi‑currency legs into a configurable base currency via cumulative‑spot conversion; portfolio reports, equity‑curve `fx_<pair>` columns, and per‑underlying local/base/dual output are all supported.  
-
-Everything is fully decoupled – you can swap a pricer, change the cost model, or add a new report without touching the backtester loop.
-
-A complete class‑level specification is maintained in [ARCHITECTURE.md](ARCHITECTURE.md). Settled decisions, with the alternatives that lost, are recorded in [DECISIONS.md](DECISIONS.md).
-
-## Project Structure
-
-`backtester/` is six layers, listed bottom‑up. A module may import downward or
-sideways within its own layer, never upward, with one documented exception
-(`market/pricers/base_pricer.py` → `pipeline/actions.py`, the leg‑key
-vocabulary). `tests/test_architecture.py` enforces the order on the import graph.
-
-- **`market/`** (rank 1) – instrument identity, calendars, the data feed and its
-  backends and typed providers, and the pricers.
-- **`book/`** (rank 2) – position state: legs, structures, trades, and the T‑1
-  read model.
-- **`pipeline/`** (rank 3) – the action schema and its logs, synthesis, order
-  conversion, and the execution seam.
-- **`signals/`** (rank 4) – the signal interface and the SMA crossover example.
-- **`engine/`** (rank 5) – configuration, daily P&L, risk, commit, and the loop
-  with its result object.
-- **`analysis/`** (rank 6) – the structure dataset, base‑currency conversion,
-  the cost model, the summary, and the report registry.
-
-`examples/` holds an end‑to‑end script; `market_data/` holds local CSVs and is
-gitignored apart from the committed fixtures.
-
-## Installation
-
-1. Clone the repository:
 ```bash
-git clone git@github.com:ducksinwar/quant-backtest-framework.git
+git clone https://github.com/ducksinwar/quant-backtest-framework.git
 cd quant-backtest-framework
-```
-2. Create and activate the conda environment:
-```bash
 conda create -n backtest python=3.12 pandas numpy matplotlib pyyaml pytest -y
 conda activate backtest
-```
-3. Run the tests to verify everything works:
-```bash
 pytest
-```
-## Quick Start
-```bash
-conda activate backtest
 python examples/sma_crossover_example.py
 ```
-The script backtests a 20/50‑day SMA crossover on four tickers across three markets – SPY and QQQ (US), 2800.HK (Hong Kong) and SXRT.DE (Germany) – each notional‑sized and FX‑converted to USD, and prints the equity curve, metrics, and trade summary.  
-The simulation calendar is the **union** of the US, HK and DE calendars (holiday calendars are served through the `DataFeed`'s `CsvBackend`, which reads `market_data/holidays/{CODE}.csv`; the `CalendarProvider` computes the union), so a day that is a holiday in only one market is still simulated. The signal gates emission per instrument with `BaseSignal.is_tradable`, so nothing is emitted for a ticker whose market is closed that day (no reject record, no warning); a held leg simply carries no price that day, so its P&L is `NaN` while `current_price` is held at the last valid mark.  
-*Replace or add CSVs in `market_data/` (named `<TICKER>_eod.csv`, columns `date`, `close`) to test on different data.*
 
-If you don’t have a `market_data/` folder yet, create one and place your CSV inside – the folder is gitignored so your data stays local.
+The example runs a 20/50-day SMA crossover on SPY, QQQ, 2800.HK and SXRT.DE from 2000 to 2025 over the union of the US, HK and DE calendars, converts the P&L to USD, prints the metrics, equity curve and trade summary, and writes `results/backtest_results.xlsx`. Its first two lines are:
 
-## Usage
+```
+Backtest complete. 230 trade(s) executed.
+Total transaction cost: $7,907.73
+```
 
-1. Place a CSV of daily adjusted prices (columns: `date`, `close`) in `market_data/`.  
-2. Create a signal class that inherits from `BaseSignal` and implements `generate_action_groups()`.  A run has one signal, so identity is the instance.  
-3. Instantiate the components:
-   - `DataFeed` with a `CsvBackend`
-   - `EquityPriceProvider` wrapping the feed
-   - `EquityPricer`
-   - `CalendarProvider` (over the same feed)
-   - Your `Signal`
-   - `Backtester` config with the signal, `asset_class_configs` keyed by `(asset_class, instrument)`, and the calendar provider; `data_feed` supplies both the daily T-1 `DataView` and the instrument reference lookup. Synthesis rules are declared by the signal (`signal.synthesis_rules`, empty by default — the engine reads the attribute directly); the only optional pipeline seam is `execution_backend` (`None` → `SimulatedExecution`)
-   - `CostModel(calculators={("equity", "spot"): EquityCostCalculator(bps=2.0)})`
-4. Run `backtester.run()` and pass the resulting `trade_history` to `Summary` for reports.
+## Testing
 
-See `examples/sma_crossover_example.py` for a complete, working template.
-
-## What Sets This Apart
-
-- **Honest validation by design** – the architecture is built around out‑of‑sample testing; purged, embargoed walk‑forward folds and a deflated Sharpe ratio reality check are the next milestones (see Roadmap).  
-- **Stateless, reviewable signals** – every signal call receives a frozen snapshot of the portfolio; no hidden state means you can resume a backtest at any point and always get the same result.  
-- **Production‑ready separation** – costs and risk attribution are post‑processing steps, so you can change assumptions instantly without re‑running the backtester (FX conversion follows the same pattern in Phase 2).  
-- **Data independence** – swapping CSV for a full SQL database with point‑in‑time data requires changing a single backend object; the rest of the code never knows the difference.
+907 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and two test classes are marked integration and read the committed fixtures under `market_data/`.
 
 ## Roadmap
 
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 1 | Core skeleton – daily loop, equities, SMA example, summary reports, cost model | ✅ Complete |
-| 2 | Purged walk‑forward cross‑validation with nested parameter selection | 🟡 In progress – Phase 2A (Tasks 1–4) + Task 5 (order pipeline) implemented |
-| 3 | Deflated Sharpe Ratio, Strategy Graveyard, multiple testing correction | ⬜ Planned |
-| 4 | Multi‑leg trades, options, partial unwinds, advanced pricers | ⬜ Planned |
+**Next**
+- Validation module: purged and embargoed walk-forward cross-validation with nested parameter selection. It starts a run from an arbitrary date with nothing saved, which is what the stateless strategy design is for.
+- Futures, index futures first: contract resolution to the near contract, roll orders as a synthesis rule, and the `ClassTicker`/`Ticker` split used end to end.
 
-## Design Notes
+**Later**
+- Deflated Sharpe ratio and multiple-testing correction: it needs the number of trials a search actually ran, so it comes with the research graveyard.
+- Data module: live ingestion and a SQL backend.
+- A portfolio layer above single-strategy runs.
+- More instruments: FX futures first, which brings component P&L (carry against mark-to-market).
+- Execution, then risk, margin and cash.
 
-The full design specification – every class, its methods, and the validation methodology – is in [ARCHITECTURE.md](ARCHITECTURE.md). Settled decisions, with the alternatives that were rejected, are in [DECISIONS.md](DECISIONS.md).  
-If you’re evaluating this project as a hiring manager, that file will give you a detailed view of the system’s depth and my approach to rigorous quant research.
+## Documentation
 
-## Testing
-```bash
-pytest
-```
-905 unit tests cover `Contract`/`LegState`, `DataFeed`, `Pricers`, `Trade`, `StrategyStructure`, `CostModel`, `Backtester`, `CalendarProvider`, `Summary`, `Signals`, the action/synthesis pipeline, and the execution seam.
-
-## Contributing
-
-This is primarily a personal research tool, but pull requests are welcome. Please open an issue first to discuss what you’d like to change.
+[ARCHITECTURE.md](ARCHITECTURE.md) is the specification of the `backtester` package; [DECISIONS.md](DECISIONS.md) records the settled decisions with the alternatives that were rejected.
 
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).
 
 ## Author
 
-Terry Chan – systematic quant, infrastructure builder.  
-GitHub: [@ducksinwar](https://github.com/ducksinwar)
+Terry Chan, [@ducksinwar](https://github.com/ducksinwar)

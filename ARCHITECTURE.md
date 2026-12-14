@@ -66,7 +66,7 @@ How the system is shaped. Read this first; nothing here is per-module.
 
 ## Overview
 
-The system is a research backtester: a strategy emits action groups, one execution seam decides the outcome of each group of orders, and every report is derived from what the run recorded rather than recomputed. There is no predefined instrument universe — the instruments arrive with the orders. Part II specifies each module in turn. The code is Python 3.12, using pandas, numpy, matplotlib, pyyaml and pytest.
+The system is a research backtester: a strategy emits action groups, one execution seam decides the outcome of each group of orders, and every report is derived from what the run recorded rather than recomputed. There is no predefined instrument universe — the instruments arrive with the orders. Part II specifies each module in turn. The rules the code must keep are listed under [Invariants](#invariants); each settled choice, with the alternative it rejected, is recorded in [DECISIONS.md](DECISIONS.md). The code is Python 3.12, using pandas, numpy, matplotlib, pyyaml and pytest.
 
 <a id="one-loop-day"></a>
 
