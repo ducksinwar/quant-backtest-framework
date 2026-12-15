@@ -1,16 +1,30 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "quant-backtest-framework"
 version = "0.1.0"
+description = "An event-driven engine for systematic strategy research."
+readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Terry Chan" }]
+dependencies = [
+    "numpy",
+    "pandas",
+    "openpyxl",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "unit: isolated, reads only data it constructs",
     "integration: reads tracked repo data (market_data/) and a real calendar",

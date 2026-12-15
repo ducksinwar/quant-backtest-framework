@@ -29,7 +29,7 @@ One loop day is four steps: mark the book and write P&L, emit and then execute, 
 ```bash
 git clone https://github.com/ducksinwar/quant-backtest-framework.git
 cd quant-backtest-framework
-conda create -n backtest python=3.12 pandas numpy matplotlib pyyaml pytest openpyxl -y
+conda create -n backtest python=3.12 pandas numpy pytest openpyxl -y
 conda activate backtest
 pip install -e .
 pytest
