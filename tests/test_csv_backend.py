@@ -5,17 +5,15 @@ import pandas as pd
 import pytest
 from backtester import CsvBackend, ClassTicker
 
-_REPO_ROOT = Path(__file__).parents[1]
-
-
-@pytest.fixture
-def backend():
-    return CsvBackend(base_dir=str(_REPO_ROOT / "market_data"))
-
 
 @pytest.fixture
 def test_backend():
     return CsvBackend(base_dir=str(Path(__file__).parent / "test_data"))
+
+
+@pytest.fixture
+def backend(test_backend):
+    return test_backend
 
 
 class TestCsvBackend:
@@ -25,7 +23,7 @@ class TestCsvBackend:
         series = backend.get_raw_series("eod_prices", "SPY")
         assert isinstance(series, pd.Series)
         assert len(series) > 0
-        assert "2024-01-02" in series.index
+        assert "1993-01-29" in series.index
 
     def test_get_raw_series_unknown_dataset_raises(self, backend):
         # The backend is a dumb read, not a forgiving one: a dataset that does
@@ -44,7 +42,7 @@ class TestCsvBackend:
         # No calendar masking: raw rows are returned verbatim.
         series = backend.get_raw_series("eod_prices", "SPY")
         assert series.index.is_monotonic_increasing
-        assert series.loc["2024-01-02"] > 0
+        assert series.loc["1993-01-29"] > 0
 
     def test_get_raw_series_returns_a_holiday_row_verbatim(self, tmp_path):
         (tmp_path / "holidays").mkdir()

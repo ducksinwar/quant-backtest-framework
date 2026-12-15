@@ -22,6 +22,8 @@ test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["backtester*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

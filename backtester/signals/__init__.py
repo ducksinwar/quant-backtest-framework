@@ -1,1 +1,1 @@
-"""Signal layer: the strategy interface and its implementations."""
+"""Signal layer: the alpha interface; user strategies live outside the package."""

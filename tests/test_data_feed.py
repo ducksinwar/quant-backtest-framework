@@ -12,6 +12,7 @@ def data_feed():
     return DataFeed(backend)
 
 
+@pytest.mark.integration
 class TestDataFeed:
     def test_get_value_returns_a_price(self, data_feed):
         val = data_feed.get_value("eod_prices", "2024-01-02", "SPY")
@@ -60,6 +61,7 @@ class TestDataFeed:
             data_feed.get_series("eod_prices", None, None, "NONEXISTENT")
 
 
+@pytest.mark.integration
 class TestDataFeedHolidays:
     """``DataFeed.get_holiday_dates`` delegates like every other dataset."""
 
@@ -78,6 +80,7 @@ class TestDataFeedHolidays:
             data_feed.get_holiday_dates("NOPE")
 
 
+@pytest.mark.integration
 class TestDataFeedReference:
     """``get_series_calendar`` / ``get_instrument_metadata`` delegate."""
 
@@ -96,6 +99,7 @@ class TestDataFeedReference:
             data_feed.get_instrument_metadata(ClassTicker("NOPE"))
 
 
+# Unmarked on purpose: this class uses tmp dirs, not repo fixtures.
 class TestCalendarMasking:
     """``DataFeed`` masks calendar-invalid rows and reindexes valid days.
 

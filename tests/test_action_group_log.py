@@ -63,8 +63,6 @@ from backtester.engine.commit import (
 from backtester.engine.pnl import compute_daily_pnl
 from backtester.engine.risk import compute_risk_measures
 from backtester.pipeline.order_conversion import action_group_to_order_group
-from backtester.signals.sma_crossover import SMACrossoverSignal
-from support import MARKET_DATA_DIR, write_price_csv
 from support import (
     _group,
     _new_trade,

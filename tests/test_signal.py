@@ -20,7 +20,9 @@ from backtester import (
     Ticker,
     TradeSnapshot,
 )
-from backtester.signals.sma_crossover import SMACrossoverSignal
+from support import load_sma_crossover_signal
+
+SMACrossoverSignal = load_sma_crossover_signal()
 
 
 def _position_book(ticker="SPY", trade_id="trade_1", structure_id="S1", size=100.0):

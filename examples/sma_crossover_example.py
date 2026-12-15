@@ -32,7 +32,7 @@ from backtester import (
     FxRateProvider,
     Summary,
 )
-from backtester.signals.sma_crossover import SMACrossoverSignal
+from sma_crossover_signal import SMACrossoverSignal
 
 DATA_DIR = ROOT / "market_data"
 RESULTS_PATH = ROOT / "results" / "backtest_results.xlsx"

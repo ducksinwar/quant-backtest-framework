@@ -8,7 +8,7 @@ Repository map:
 
 - `backtester/` — package source. The six layers are directories under it; `backtester/__init__.py` is the package facade.
 - `tests/` — test suite, with shared builders in `tests/support.py`, fixtures in `tests/conftest.py`, and tracked test data under `tests/test_data/`.
-- `examples/sma_crossover_example.py` — runnable example.
+- `examples/sma_crossover_signal.py` — the example strategy; `examples/sma_crossover_example.py` is its runnable runner.
 - `market_data/` — tracked market-data fixtures: price CSVs, `instruments.csv`, `series_meta.csv` and `holidays/`.
 - `results/` — generated output. Gitignored and untracked.
 
@@ -46,7 +46,7 @@ conda run -n backtest pip install <package>
 
 Tests live in `tests/`. Shared constants, builders and stubs live in `tests/support.py` and are imported explicitly by each test module. `tests/conftest.py` is a tracked fixture module: it holds the autouse registry restoration fixture and `simple_csv`. Do not delete or weaken those fixtures.
 
-`pyproject.toml` declares the `unit` and `integration` markers. Unmarked tests are unit tests; no test carries `@pytest.mark.unit`. Only `tests/test_backtester.py` and `tests/test_data_view.py` carry `@pytest.mark.integration`, and integration tests read tracked files under `market_data/`.
+`pyproject.toml` declares the `unit` and `integration` markers. Unmarked tests are unit tests; no test carries `@pytest.mark.unit`. The integration marker is on the relevant classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py`; integration tests read tracked files under `market_data/`.
 
 pytest's built-in `tmp_path` works as-is; do not override it. If a temporary-directory or permission error appears, stop and report it rather than overriding `tmp_path`, passing `--basetemp`, or adding ad hoc test infrastructure.
 

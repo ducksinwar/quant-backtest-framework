@@ -7,7 +7,7 @@ from backtester import CsvBackend, DataFeed, EquityPriceProvider
 @pytest.fixture
 def provider():
     backend = CsvBackend(
-        base_dir=str(Path(__file__).parents[1] / "market_data")
+        base_dir=str(Path(__file__).parent / "test_data")
     )
     feed = DataFeed(backend)
     return EquityPriceProvider(feed)
@@ -22,8 +22,8 @@ def test_provider():
 
 class TestEquityPriceProvider:
     def test_get_price_returns_float(self, provider):
-        price = provider.get_price("SPY", "2024-01-02")
-        assert price == 458.8092041015625
+        price = provider.get_price("SPY", "1993-01-29")
+        assert price == 24.113256454467773
 
     def test_get_price_missing_date_returns_none(self, provider):
         price = provider.get_price("SPY", "1980-01-01")
@@ -31,7 +31,7 @@ class TestEquityPriceProvider:
 
     def test_get_price_missing_ticker_raises(self, provider):
         with pytest.raises(FileNotFoundError, match="series_meta"):
-            provider.get_price("NONEXISTENT", "2024-01-02")
+            provider.get_price("NONEXISTENT", "1993-01-29")
 
     def test_get_price_known_value(self, test_provider):
         price = test_provider.get_price("SPY", "1993-01-29")

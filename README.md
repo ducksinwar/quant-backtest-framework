@@ -43,9 +43,30 @@ Backtest complete. 230 trade(s) executed.
 Total transaction cost: $7,907.73
 ```
 
+## Using your own strategy
+
+`examples/` and `market_data/` are tracked read-only demo and integration fixtures: the tests depend on both directories.
+
+Write your strategy in your own module or project. Subclass `BaseSignal` and import public names from `backtester`. Do not add strategies under `backtester/signals/`; that directory holds the signal layer of the framework package.
+
+Your own data directory uses the same layout as `market_data/`: one `<TICKER>_eod.csv` file per ticker, `series_meta.csv`, `instruments.csv`, and `holidays/<CODE>.csv`. Point `CsvBackend(base_dir=...)` at that directory; `market_data/` is the reference layout. `CsvBackend` is the only built backend, and a different data source requires a backend class supplied by the caller.
+
+Configure output in the `Summary` spec:
+
+```python
+spec = {
+    "reports": {"metrics": True},
+    "output": {"format": "excel", "path": "path/to/results.xlsx"},
+}
+```
+
+`Summary.generate` takes no output or path argument. If the `output` block omits `path`, `validate_output_spec` defaults it to `"summary_output"`. The framework has no default `results/` directory, so set `path` explicitly.
+
+`market_data/` is frozen: do not update it daily in git, and keep operational data outside the tracked fixtures. The `results/` directory in this repository is only the output path chosen by the example runner; an external project uses its own results directory and its own ignore rules.
+
 ## Testing
 
-908 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and two test classes are marked integration and read the committed fixtures under `market_data/`.
+908 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and the integration-marked classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py` read the committed fixtures under `market_data/`.
 
 ## Roadmap
 

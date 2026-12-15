@@ -1,17 +1,18 @@
 import pandas as pd
 
-from backtester.pipeline.actions import (
+from backtester import (
     Action,
     ActionGroup,
     ActionType,
+    BaseSignal,
+    ClassTicker,
     ContractSpec,
     LegSpec,
     Side,
     StructureSpec,
+    Ticker,
     TradeSpec,
 )
-from backtester.market.identifiers import ClassTicker, Ticker
-from backtester.signals.base_signal import BaseSignal
 
 
 class SMACrossoverSignal(BaseSignal):

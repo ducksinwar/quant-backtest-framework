@@ -9,6 +9,8 @@ a builder is a function you call, so the call site is visible at the top of
 the file that makes it.
 """
 
+import importlib.util
+from functools import lru_cache
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -54,6 +56,23 @@ from backtester.pipeline.execution_log import ExecutionGroupLog
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MARKET_DATA_DIR = REPO_ROOT / "market_data"
 TEST_DATA_DIR = Path(__file__).resolve().parent / "test_data"
+
+
+@lru_cache(maxsize=None)
+def load_sma_crossover_signal():
+    """Load ``SMACrossoverSignal`` from ``examples/`` by file path.
+
+    The example strategy lives outside the package, so tests load it directly
+    rather than importing ``examples`` as a package; the cache keeps one class
+    object shared across test modules.
+    """
+    path = REPO_ROOT / "examples" / "sma_crossover_signal.py"
+    spec = importlib.util.spec_from_file_location(
+        "sma_crossover_signal", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.SMACrossoverSignal
 
 
 def write_price_csv(base_dir, rows, ticker="TEST"):

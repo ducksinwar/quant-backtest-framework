@@ -38,7 +38,6 @@ The specification of the `backtester` package: how the six layers are shaped (Pa
     - [ExecutionLog](#executionlog)
   - [Signals](#signals)
     - [BaseSignal](#basesignal)
-      - [The example signal (demonstration only)](#the-example-signal-demonstration-only)
   - [Engine](#engine)
     - [Config](#config)
     - [PnL](#pnl)
@@ -175,14 +174,14 @@ Governing decisions: [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decid
 
 | rank | layer | files | lines | holds | may import |
 |---|---|---|---|---|---|
-| 6 | `analysis` | 20 | 2,294 | report datasets, currency, cost, reports | `engine`, `signals`, `pipeline`, `book`, `market` |
+| 6 | `analysis` | 20 | 2,297 | report datasets, currency, cost, reports | `engine`, `signals`, `pipeline`, `book`, `market` |
 | 5 | `engine` | 6 | 733 | config, the loop, commit, the result | `signals`, `pipeline`, `book`, `market` |
-| 4 | `signals` | 3 | 267 | the alpha interface | `pipeline`, `book`, `market` |
+| 4 | `signals` | 2 | 77 | the alpha interface | `pipeline`, `book`, `market` |
 | 3 | `pipeline` | 10 | 1,863 | actions, orders, conversion, execution, logs | `book`, `market` |
 | 2 | `book` | 5 | 422 | leg, structure, trade, T-1 read model | `market` |
 | 1 | `market` | 14 | 1,262 | contracts, calendars, data, views, pricers | nothing above it |
 
-58 files (each layer's package `__init__` included) and 6,841 lines, plus the unranked `backtester/__init__.py` facade above them all.
+57 files (each layer's package `__init__` included) and 6,654 lines, plus the unranked `backtester/__init__.py` facade above them all.
 
 `tests/test_architecture.py` parses every import in the package and fails on any runtime upward edge, so a violation cannot land without a visible test change.
 
@@ -1085,21 +1084,6 @@ into orders is **action group synthesis**, recorded in the `ActionGroupLog`.
   which pass straight to the execution seam (see [Execution](#execution)).
   There is no strategy-layer check stage and no rejection path.  The signal
   never builds an order.
-
-#### The example signal (demonstration only)
-
-- **SMACrossoverSignal** (example): parameters `short_window`, `long_window`,
-  `tickers` and `notional`.  It
-  evaluates each ticker independently and converts the target notional into
-  fractional shares via `notional / price` using `DataView.reference_price`
-  (the most recent actual observation at or before the T-1 cutoff), stamping
-  the new structure with
-  `reference_price_date = DataView.reference_price_date(ticker)`.
-  It emits a
-  `NEW` action group (a `TradeSpec` carrying the trade tags) when the short SMA
-  is above the long SMA and it holds nothing, and a structure-scoped `UNWIND`
-  action group carrying the holding's `trade_id` and `structure_id` when it
-  crosses back below.  It is fully stateless.
 
 ## Engine
 
