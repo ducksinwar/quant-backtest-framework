@@ -66,6 +66,8 @@ The vintage boundary is T-1: the decision side reads only data at or before T-1,
 
 - One statement per rule. If a rule already has a home, link to it; do not restate it in a second section.
 - A line that is only a bold lead ends `:`, and exactly one blank line separates it from the block below. A bold lead that starts a paragraph is prose, and ends `.`.
+- Use a standalone bold lead only to introduce a distinct subtopic with its own block: multiple paragraphs, a list plus explanation, or a table. Do not use one to label a single field, method or error list. A bold lead creates no heading anchor and is scannable, not navigable.
+- These layout rules apply only to `###` sections of `ARCHITECTURE.md`: each section opens with short prose; fields, methods, rules and errors use flat, single-level bullet lists, where a bullet is one item and not a container for nested bullets; each paragraph or bullet stays on one source line, with manual line breaks only in fenced code blocks and tables. `README.md`, `DECISIONS.md` and `AGENT.md` keep their existing conventions.
 - Do not describe what the design used to be. Words such as "no longer", "used to" and "was removed" date the document; state what is true now.
 - Do not name a type or a capability that does not exist, except as a forward note in the same breath as the fact that does.
 - Do not link to the section you are writing in.
@@ -88,4 +90,6 @@ Before reporting a documentation change:
 - Run the test suite and confirm the result is unchanged.
 - Verify every `#` link resolves.
 - In `ARCHITECTURE.md`, every line that is only a bold lead ends `:` and is followed by a blank line.
+- A formatting-only pass changes markup and line layout only: it does not add, remove or reword prose or invent opening text.
+- For a formatting-only pass on a CRLF file, keep the multiset of inline code spans, link targets and anchor IDs unchanged and confirm there are no bare LF line endings; formatting must not add, drop or rename any of them.
 - Confirm U+200B and U+FEFF do not appear in any file you touched.

@@ -466,209 +466,62 @@ The backtester never needs to know *how* the pricer gets its inputs. It calls th
 
 Position state, bottom up: a leg, the structure that groups legs atomically, the trade that groups structures, and the T-1 read model the signal sees.
 
+The book objects hold position; emitted events live in the action and execution logs ([D-018](DECISIONS.md#d-018-the-log-records-events-the-trade-objects-record-position)), order ownership is recorded on `OrderMapping`, and cost is derived from the execution log ([D-013](DECISIONS.md#d-013-cost-derives-from-the-execution-log), see [CostModel](#costmodel)).
+
 ### LegState
 
-**`LegState`** – a mutable dataclass holding all position-level data for
-a single leg (`contract`, `leg_id`, `current_price`, `current_size`,
-`entry_price`, `daily_total_pnl`, `risk_measures`, `pricing_inputs`,
-`tags`).  The backtester constructs and mutates `LegState` directly.  Costs are
-derived from the execution log (see [CostModel](#costmodel)),
-not from a per-leg marker.
+`LegState` (`backtester/book/leg_state.py`) is the mutable position state for one leg. It holds:
 
-The fields below describe the position-level data now held by `LegState`:
-  - `contract: Contract` – reference to the immutable instrument identity.
-  - `leg_id: str` – a globally unique identifier for this leg instance, assigned
-    by the backtester at creation. Used to match cost series and risk data across
-    different parts of the system (e.g., `CostModel` output to `Summary`).
-  - `current_price: float` – the leg’s last mark.  Written by the daily P&L
-    step; a new leg is initialised to its fill price at creation, together with
-    a 0.0 entry-day P&L, because commit never re-prices.  It is never rewritten
-    when deltas are applied to an existing leg.
-  - `current_size: float` – the number of units currently open.
-  - `entry_price: float` – the weighted‑average entry price of the open position.
-  - `daily_total_pnl: list[float]` – daily total P&L changes, appended by the
-    backtester.
-  - `risk_measures: dict[str, list[float]]` – per‑measure time series of
-    position‑level exposure in the leg’s local currency, per unit of each
-    measure’s own driver (delta per unit of spot, vega per vol point);
-    additive across a structure’s legs.
-  - `pricing_inputs: dict[str, list[float]]` – per‑key time series of raw
-    market data used to value this leg (populated when `record_pricing_inputs`
-    is enabled).
-  - `tags: list[str] | None` — optional operational labels assigned by the
-    strategy (e.g. strategy name, asset sub‑class).  Tags are not part of
-    instrument identity; they belong on the mutable `LegState`, not on the
-    immutable `Contract`.  Used by the summary/reporting layer for
-    filtering and grouping.
+- `contract: Contract` - immutable instrument identity; pricers receive `Contract`, never `LegState` ([D-005](DECISIONS.md#d-005-pricers-take-a-contract-never-position-state)).
+- `leg_id: str` - engine-minted UUID at creation. A leg identity used by snapshots and diagnostics, not an aggregation key: cost is keyed by `structure_id`, and risk/structure aggregation follows structure and leg order.
+- `current_price: float` - the last valid mark. Commit creates a new leg at its fill price with an initial `0.0` in `daily_total_pnl`. The daily P&L step updates it only when `pricer.price(contract, date)` returns a price; on a missing price it stays unchanged and `NaN` is appended ([D-003](DECISIONS.md#d-003-a-missing-price-appends-nan-and-holds-the-mark)). `apply_deltas` never reads or writes it.
+- `current_size: float` - signed units currently open. Creation sets the fill's signed size; after creation only `StrategyStructure.apply_deltas` changes it.
+- `entry_price: float` - weighted-average entry price of the open position; initialised to the fill price. When a leg grows in absolute size, `StrategyStructure.apply_deltas` reweights it with the executed price; reductions leave it unchanged.
+- `daily_total_pnl: list[float]` - daily P&L increments, never a cumulative balance ([D-002](DECISIONS.md#d-002-pnl-is-return-centric)). Creation appends `0.0`; each subsequent loop day appends `(price_today - current_price) * contract.multiplier * current_size` when a price exists, otherwise `NaN`. All cumulative figures are derived by consumers.
+- `risk_measures: dict[str, list[float]]` - per-measure series. Pricer methods return per-unit values; the engine's risk step stores position-level values in local currency scaled by `contract.multiplier * current_size` for active legs. On a day the pricer returns `None`, `append_day` appends `NaN` to each existing series; it does not create keys from an empty dict. When a structure closes, commit appends `0.0` to each existing risk series on its legs before the risk step; the structure has left active trading, so the risk step does not see it. Stored values are additive across legs.
+- `pricing_inputs: dict[str, list[float]]` - raw pricing inputs per key, written only when `AssetClassConfig.record_pricing_inputs` is true: at leg creation for the keys the pricer returns, and each day by the P&L step via `append_day`. Ignored by P&L and Summary; retained for analysis.
+- `tags: list[str] | None` - optional labels copied from `LegSpec.tags` at creation. They do not affect pricing, the loop, cost or report rows. They are carried into `LegSnapshot.tags` for signal-facing inspection; the structure dataset and trade summary read structure/trade tags, not leg tags ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
 
-- The LegState is a **pure data holder** for leg‑level P&L and risk. All P&L calculations are performed by the backtester (see [Backtester](#backtester)). The pricer reads `params` to know what it is pricing.
-
-- **Internal P&L tracking (populated by the backtester):**
-  - `daily_total_pnl: list[float]` – a time series of the daily total P&L changes for this leg, recorded each day the leg is alive.  
-    The backtester computes this value and appends it. On days when the pricer returns `None` (data missing), `NaN` is appended.
-  - `current_price: float` – the most recent valid mark‑to‑market price. This is updated **only** when the pricer returns a valid price; on missing days, it remains unchanged. This ensures the next valid day’s P&L captures the full return over the gap.
-  - `current_size: float` – the number of units currently open.  
-    The backtester uses this to scale the per‑unit price change when computing P&L.  
-    The meaning of “unit” depends on the asset class:
-    - Equities/futures: shares or contracts.
-    - FX forwards/swaps: notional, expressed in the notional currency of the contract (e.g., ¥100 M for a USD‑JPY forward).  
-      **The pricer’s `price()` method returns a value such that `(price(t) – price(t‑1)) × current_size × multiplier` directly yields the daily P&L in the instrument’s reporting currency (for FX forwards, always USD).**  
-      The pricer internally accounts for the notional currency and applies the appropriate pricing formula; the backtester never needs to know whether the notional is in JPY, USD, or another currency.
-  - `entry_price: float` – the weighted‑average entry price (or rate) of the open position. Updated by the backtester on partial adds (via weighted average); unaffected by partial unwinds.
-
-  No cumulative realized/unrealized P&L is stored on the LegState. All derived P&L metrics (total gross, realized, unrealized) are computed on‑the‑fly by consumers (Summary, PositionBook snapshot builder, DataExtractor) directly from the raw daily P&L series, `current_price`, `current_size`, and `entry_price`.
-
-- **Risk‑measure storage (for P&L decomposition and risk attribution, populated by the backtester):**
-  - For asset classes that declare `risk_measures`, the backtester stores every requested measure as a per‑measure time series on the LegState. Only **additive** quantities belong here (e.g. `delta`, `gamma`, `vega`); the non‑additive building blocks a decomposition also needs — raw observations and counterfactual valuations — are recorded separately on `pricing_inputs` (see [BasePricer](#basepricer)).
-  - Each measure’s time series is the entry for that key in `leg_state.risk_measures` (e.g. `leg_state.risk_measures["delta"]`).
-  - On a valid trading day, the backtester appends the value returned by `pricer.risk_measures(...)`, scaled by multiplier and size, to each list.
-  - On a day when the pricer returns `None` (data gap), **`NaN` is appended** to each list to keep them aligned with `daily_total_pnl`.
-  - When component PnL is computed on the next valid day, the backtester retrieves the most recent **non‑NaN** entry from each relevant list (by scanning backwards). This provides the “T‑1” value for the P&L decomposition, which will be the last valid data before the gap.
-
-- **Component PnL lists (populated by the backtester when decomposition is enabled):**  
-  The backtester computes and stores the resulting component P&L time series alongside `daily_total_pnl`. Examples:
-  - `mtm_pnl: list[float]` – the mark‑to‑market component.
-  - `carry_pnl: list[float]` – the carry component.
-  - `delta_pnl: list[float]`, `gamma_pnl: list[float]`, `vega_pnl: list[float]` – greeks‑based P&L decomposition.
-  These lists are appended to on valid days; on missing days, `NaN` is appended.
-
-- **Pricing inputs (optional):**  
-  `pricing_inputs: dict[str, list[float]]` – a dictionary mapping variable names to a daily time series of the actual market data used to value this instrument.  
-  This is populated only when `record_pricing_inputs = True` in the asset class configuration.  
-  Example keys: `'implied_vol'`, `'forward_price'`, `'rate'`, `'days_to_maturity'`, `'dividend_yield'`.  
-  The data is ignored by the backtester and standard summary; it is retained for post‑mortem analysis, allowing users to drill into the specific market moves that drove P&L.  
-  *(Note: there may be overlap between pricing inputs and risk measures. This is intentional – risk measures feed the PnL calculator, while pricing inputs provide a complete, human‑readable audit trail. No deduplication is performed.)*
-
-- **Terminology:**
-  - **Pricing inputs** = raw market quotes fed into the pricer (e.g., implied vol, forward price), plus any counterfactual valuations a decomposition needs (see [BasePricer](#basepricer)). Stored only when `record_pricing_inputs = True`.
-  - **Risk measures** = the pricer’s additive outputs, one per requested measure (e.g., delta, gamma, vega), which the engine scales to position risk. Stored whenever `risk_measures` is configured.
+`append_day(store, today, prior_len)` appends one day's values to a per-leg series store. A key not yet in the store is created with `prior_len` leading `NaN`s (one per earlier day) before today's value is appended; an existing key omitted from `today` receives `NaN`. This keeps every series index-aligned with `daily_total_pnl`.
 
 <a id="strategy-structure-atomic-leg-grouping"></a>
 
 ### StrategyStructure
 
-A **structure** is the atomic unit of *modification*.
+`StrategyStructure` (`backtester/book/strategy_structure.py`) groups a set of `LegState` legs into one modification unit. It carries `structure_id`, `legs` (a list of `LegState`), `tags: list[str] | None` and `entry_date: str | None`.
 
-A `StrategyStructure` groups a set of `LegState` legs that must always be opened, scaled, and unwound together as a single unit.  
-It is the natural entity for cost quotation and execution.
-
-- **Atomic design:**  
-  - `legs` – a fixed list of `LegState` instances.  
-  - Leg sizes move in lockstep: `apply_deltas` is the only size-changing operation, and it applies one executed signed delta per leg. Conversion derives those deltas proportionally from the anchor, so the relative sizes of the legs are constant throughout the structure’s life.
-  - No separate active/history leg lists – the whole structure is always opened or closed together.
-  - Partial unwind is intended solely for risk‑management adjustments (e.g., delta hedging, dynamic hedge rebalancing). Strategy‑driven scaling‑out is always performed by closing whole structures.
-  - **Contract homogeneity:** every leg of a structure shares `underlying`, `asset_class`, `instrument` and `currency`; `multiplier` is deliberately not compared. Enforced at conversion, so a structure is one quotable, one‑currency unit. A covered call or a collar mixes `instrument` (spot + option) and is therefore **two structures**, quoted and costed separately (see [Actions](#actions)).
-
-Governing decision: [D-001](DECISIONS.md#d-001-hedge-adds-to-the-position-it-hedges-the-schema-has-a-shape-for-that).
-
-- **Entry date and roll:**  
-  - Each structure records an `entry_date` — the date it first opened, i.e. the start of its `daily_total_pnl`.  
-  - Roll is not a lifecycle method.
-- **No structure event log.**  `StrategyStructure` keeps no
-  per-structure `event_log`, a `leg_size_changes` map, or `cost_exposures`.
-  Every lifecycle fact is recorded once on the **execution log** (see [CostModel](#costmodel)):
-  the executed `Order`, its per-order fills (each carrying the completed
-  `Contract`, the signed size and the price) and the structure it belongs to
-  (via `OrderMapping`).  Cost is computed from that log, so the structure is a
-  pure position holder: sizes, entry prices and `entry_date` only.
-
-- **Lifecycle methods:**
-  - `open(date)` – sets `entry_date` on first open.
-  - `apply_deltas(leg_deltas)` – applies one `(signed_delta, price)` pair
-    per leg, in leg order.  The price is used only to re-weight the entry price
-    on a leg that grows and is ignored on a reduction; a delta that would flip
-    a leg’s sign is rejected.  The structure never reads or writes
-    `current_price` — that is the leg’s mark, written by the daily P&L
-    step and at creation.  The anchor and the proportional rule live in
-    conversion (see [OrderConversion](#orderconversion)), so the structure never reconstructs a position from
-    an action.
-
-- **Cost and tags:**  `StrategyStructure` performs no cost arithmetic and holds
-  no cost marker.  Structure tags are carried on the structure and are the tag
-  the summary dataset uses; leg-level tags (`LegSpec.tags` / `LegState.tags`)
-  are no longer read by the dataset or the order (`OrderLeg` carries no tags).
-
-Leg-level tags are retained under D-021 (human-facing output is a valid reason for a field).
-
-- **Analytical grouping (optional):**  
-  - Underlying / instrument‑based grouping is native: the summary module can inspect the legs to determine the underlying ticker, currency pair, or asset class. No tags are needed for that.  
-  - User‑defined tags: Structures can carry an optional list of string tags. Tags are copied from the `StructureSpec` when the structure is created. Tags are completely ignored by the backtester and cost model; they exist solely for the summary module.
-
-- **Shapes:**  A structure holds one or more `LegState` legs.  Multi-leg shapes
-  are intra-instrument only (see [Actions](#actions)), and every leg of one
-  structure shares `currency`, so a structure is never multi-currency.  `open`
-  and `apply_deltas` are the whole lifecycle; roll is not a lifecycle method.
+- `open(date)` sets `entry_date` only if it is `None`; `Trade.add_structure` calls it.
+- `apply_deltas(leg_deltas)` takes one `(signed_delta, price)` pair per leg in leg order. It validates every leg before mutating any: wrong length raises `ValueError`; a malformed pair or non-numeric price raises `TypeError`; a delta on a flat leg or one that would flip the leg's sign raises `RuntimeError`; a delta closing a leg to zero within `rel_tol=1e-9` sets its size to `0.0`.
+- On growth, `apply_deltas` reweights `entry_price` with the executed price; on reduction, `entry_price` is unchanged. It never reads or writes `current_price`.
+- `StrategyStructure` does not enforce proportional deltas: conversion derives proportional order quantities from the anchor, and commit applies each fill's own `signed_size`.
+- `is_flat` is true only when every leg's `current_size == 0.0`; a structure with one flat leg and one live leg stays active.
+- All legs share `underlying`, `asset_class`, `instrument` and `currency`; `multiplier` is exempt. Conversion enforces this (see [Actions](#actions) and [OrderConversion](#orderconversion)).
+- `tags` are copied from the `StructureSpec` (or the matching structure inside `TradeSpec`) at creation; they are carried into `StructureSnapshot.tags` and become the `tags` column in the structure dataset; they do not affect the loop, pricing or cost ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
+- Convention for signal authors, not an enforced rule: a partial add to an existing structure is reserved for hedge adjustments ([D-001](DECISIONS.md#d-001-hedge-adds-to-the-position-it-hedges-the-schema-has-a-shape-for-that)); ordinary scaling in adds a new structure. Conversion accepts a partial add on any open structure.
 
 ### Trade
 
-A **trade** is a
-user-defined grouping of structures with **no single direction**; its **entry
-date is fixed** from open to close (set once when the first structure is added),
-and it exits when its **last** structure closes.
+`Trade` (`backtester/book/trade.py`) groups structures. It carries `trade_id`, `tags: list[str] | None`, `active_structures`, `structure_history`, `entry_date: str | None` and `exit_date: str | None`.
 
-A `Trade` represents a strategy‑level position that may consist of one or more **strategy structures** (each an atomic grouping of instruments).  
-It mirrors the backtester’s two‑list pattern: `active_structures` for currently live structures, and `structure_history` for the immutable record.
-
-- **Internal state:**
-  - `active_structures` – list of currently open `StrategyStructure` objects.
-  - `structure_history` – list of **all** `StrategyStructure` objects ever added to this trade (never removed).
-  - `tags` – an optional list of user‑defined string tags (e.g., `['EM_Asia', 'carry', 'live']`).  
-    Tags are assigned when the trade is created (copied from the `TradeSpec`). They serve two purposes:
-    - **Post‑backtest analysis:** The summary module can filter, group, and recombine trades by tag without re‑running the backtest.
-    - **Signal/hedging logic:** Tags are included in the `PositionBook` snapshot (see [PositionBook](#positionbook)), so signals can read them to make state‑dependent decisions (e.g., identifying which structures are hedges vs. alpha legs).
-    Tags have no effect on the core backtester loop or the cost model.
-  - `entry_date: str` – the date the trade was first opened (its first structure was added).  
-    Set once when the trade is created; never changes.
-  - `exit_date: str | None` – the date the trade was fully closed (all structures unwound).  
-    Set when the trade is removed from `active_trades`; `None` while any structure remains alive.
-
-- **Lifecycle methods:**
-  - `add_structure(structure, date)` – adds a new `StrategyStructure` to the trade. Used both when a trade is first created and later when a signal scales into a position. The structure is appended to `active_structures` and `structure_history`, and `structure.open(date)` is called.
-  - `apply_deltas(structure, date, leg_deltas)` – passes one executed `(signed_delta, price)` pair per leg to `structure.apply_deltas(leg_deltas)`, so each growing leg re-weights its own entry price and the mark is never written.  When every leg reaches zero the structure is removed from `active_structures` (it stays in `structure_history`) and, if it was the trade’s last, `exit_date` is set.  A structure left with one flat leg and one live leg stays active.  Roll is not a `Trade` lifecycle method either.
-
-- **Scaling in and out:**
-  - **Scaling in** is achieved by calling `add_structure(...)` multiple times on the same trade, each time adding a new structure. (A partial add to an existing structure — `apply_deltas` with growing deltas — is reserved for hedge adjustments.)
-  - **Scaling out** is achieved by applying negative deltas to one or more structures. Closing a whole structure in one action is a full-structure UNWIND; a residual is a partial unwind on the last structure.
-
-- **P&L and risk aggregation:**  
-  The authoritative P&L and risk data lives at the leg level. The `Trade` object does not store or compute aggregated values; it only holds the structures. The `Summary` and `PositionBook` consumers work from structure‑level (leg‑summed) data.
-
-- **No cost deduction inside Trade.**  
-  Cost calculation is entirely deferred to the `CostModel`, which reads the execution log and the `OrderMapping` (see [CostModel](#costmodel)).  `Trade` carries no execution linkage (`order_id` / `fill_id` / `execution_marker` were removed).
-
-**Structures per trade.**  A trade may hold several structures; adding one is
-the scaling-in path (see [Actions](#actions)), and the trade keeps a single
-`entry_date` across all of them.
+- `add_structure(structure, date)` sets `entry_date` once if it is `None`, appends the structure to both `active_structures` and `structure_history`, and calls `structure.open(date)`. `structure_history` keeps every structure ever added and never removes one; entries are the live mutable objects, shared with `active_structures` while active.
+- `apply_deltas(structure, date, leg_deltas)` delegates to `structure.apply_deltas`; when `structure.is_flat` it removes that structure from `active_structures` while leaving it in `structure_history`, and when no active structures remain it sets `exit_date` to `date`. `exit_date` is set by `Trade.apply_deltas`; after the day's actions the engine's commit settle step prunes emptied trades from `active_trades` and clears a stale same-day `exit_date` if the trade was reopened within the same group.
+- `tags` are copied from `TradeSpec` at creation, carried into `TradeSnapshot.tags`, and emitted by the trade summary report as `tags`; they do not affect the loop, pricing or cost. Trade-level tags do not identify individual structures; structure-level tags do ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
+- `Trade` stores no P&L or risk aggregates; those live on the legs (`LegState.daily_total_pnl`, `LegState.risk_measures`).
 
 ### PositionBook
 
-- **`PositionBook`** is the read-only T-1 read model: one type holding the loop
-  day that built it (`date`) and the active trades, with exactly two lookups.
-  `holdings(ticker)` walks trades -> structures -> legs and returns **every**
-  matching leg as a `(Holding, ...)` tuple in that order — a ticker can be
-  held twice, by two structures or by two legs of one — and choosing among
-  the legs is the caller's policy.  `resolve_structure(structure_id)` returns
-  `(owner_trade_id, snapshot)` for the first match in book order, or `None`;
-  a duplicate id across two trades resolves to the earlier trade instead of
-  raising, because the engine mints each id once and the book is a read
-  model, not a validator.  `date` is the loop day the snapshots were built
-  from, which the signal reading them the next morning sees as T-1.  The
-  example signal dereferences `holdings(ticker)[0]` only in its exit branch,
-  behind a `RuntimeError` when the count is not one: an invariant tripwire is
-  not a rejection path — it reports that the signal's own one-holding premise
-  is false, and makes no decision about whether to trade.
+`PositionBook` (`backtester/book/position_book.py`) is the frozen T-1 read model, constructed as `PositionBook(date: str | None = None, trades: tuple[TradeSnapshot, ...] = ())`. The initial empty book before the first loop day has `date=None` and `trades=()`. Each loop day T builds a new book at the end of the day, after mark-to-market, execution/commit and the risk step, via `build_position_book(active_trades, T)`; the signal on T+1 receives it as the T-1 view. The book projects only active trades and their active structures and holds frozen snapshots, never live `Trade` or `LegState` references; closed structures are absent by construction.
 
-- **One projection and one log.**  Each loop day builds one read-only view of
-  the book: the **live tree** (`PositionBook` → `TradeSnapshot` →
-  `StructureSnapshot` → `LegSnapshot`, rebuilt from `active_trades`).  The tree
-  answers *what do I hold right now* — sizes, marks, risk measures and tags as
-  of T-1 — so a structure that has closed is absent by construction.  Its tags
-  are normalised, never deduped: a snapshot's tags are exactly the tags the
-  live object holds.
+All read-model types are frozen dataclasses; `LegSnapshot` is also keyword-only. Fields:
 
-No snapshot carries `exit_date`: the tree
-is built from `active_trades` after `_settle_exits`, so the field would be
-`None` for every element.
+- `LegSnapshot`: `contract: Contract`, `size: float`, `entry_price: float`, `current_price: float`, `leg_id: str`, `risk_measures: dict[str, float]`, `daily_total_pnl: tuple[float, ...]`, `component_pnls: dict`, `tags: tuple[str, ...]`. `ticker` returns `contract.ticker.value`; `asset_class` returns `contract.asset_class`. `risk_measures` is a fresh dict containing each measure's most recent value when that value is not `None` or `NaN`; a measure whose series is empty or whose latest value is `None`/`NaN` is omitted. It does not scan backward for an earlier non-NaN value. `daily_total_pnl` is a tuple copy taken when the book is built. `component_pnls` is an empty dict scaffold that no current code populates. `tags` is `tuple(value or ())`, preserving duplicates rather than deduplicating.
+- `StructureSnapshot`: `legs: tuple[LegSnapshot, ...]`, `structure_id: str`, `entry_date: str | None`, `tags: tuple[str, ...]`.
+- `TradeSnapshot`: `trade_id: str`, `structures: tuple[StructureSnapshot, ...]`, `entry_date: str | None`, `tags: tuple[str, ...]`.
+
+`PositionBook` has exactly two lookups:
+
+- `holdings(ticker)` walks trades -> structures -> legs and returns a tuple of every leg whose ticker matches, in book order. Each match is a `Holding` carrying `trade_id`, `structure_id` and the matched `leg: LegSnapshot`, so the caller gets the snapshot and its address together. The walk does not short-circuit and returns every match even when the ticker is held by two structures or two legs; it returns `()` when there are no matches.
+- `resolve_structure(structure_id)` returns `(owner_trade_id, StructureSnapshot)` for the first match in book order, otherwise `None`; a duplicate ID resolves to the earlier trade because IDs are minted once and the book is a read model, not a validator.
 
 <a id="order-pipeline-synthesis-and-conversion"></a>
 
