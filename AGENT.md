@@ -90,6 +90,6 @@ Before reporting a documentation change:
 - Run the test suite and confirm the result is unchanged.
 - Verify every `#` link resolves.
 - In `ARCHITECTURE.md`, every line that is only a bold lead ends `:` and is followed by a blank line.
-- A formatting-only pass changes markup and line layout only: it does not add, remove or reword prose or invent opening text.
+- A formatting-only pass changes markup and line layout only: it may add, move or remove standalone bold leads that group existing blocks and may promote an existing sentence to opening prose; it must not add, remove or reword substantive prose or invent opening text.
 - For a formatting-only pass on a CRLF file, keep the multiset of inline code spans, link targets and anchor IDs unchanged and confirm there are no bare LF line endings; formatting must not add, drop or rename any of them.
 - Confirm U+200B and U+FEFF do not appear in any file you touched.
