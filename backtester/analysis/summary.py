@@ -93,8 +93,8 @@ class Summary:
         self._agg_cache: dict = {}
         self._cache: dict = {}
         # Optional: widened so construction needs no currency.  The one reader
-        # (``by_underlying``) compares it against a row's currency, and
-        # ``None != "USD"`` is a safe miss before the first run.
+        # (``by_underlying``) compares it against a structure dict's currency,
+        # and ``None != "USD"`` is a safe miss before the first run.
         self._base_currency: str | None = None
 
     @property

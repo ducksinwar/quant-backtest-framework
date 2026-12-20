@@ -1,15 +1,15 @@
-"""The report boundary: structure rows, in both currencies, and their extraction.
+"""The report boundary: the structure data, in both currencies, and its extraction.
 
 A report never needs the :class:`~backtester.analysis.summary.Summary` that
-built the rows, only the rows -- and the two currency views of them.  Handing
-over a ``StructureDataset`` says nothing about which view a report reads: every
-report reads ``base`` by default, and the one report that renders both (see
-``by_underlying``) reads ``local`` / ``base`` explicitly.
+built the structure data, only the dicts -- and the two currency views of
+them.  Handing over a ``StructureDataset`` says nothing about which view a
+report reads: every report reads ``base`` by default, and the one report that
+renders both (see ``by_underlying``) reads ``local`` / ``base`` explicitly.
 
-``extract_structure_data`` is where those rows come from: one pass over the
-trade history, turning each structure's leg series into a row of aligned
+``extract_structure_data`` is where those dicts come from: one pass over the
+trade history, turning each structure's leg series into a dict of aligned
 pandas Series.  ``group_structures_by_trade`` is the grouping every consumer
-of the rows shares.
+of the structure data shares.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import pandas as pd
 
 @dataclass(frozen=True)
 class FxFactor:
-    """The conversion that produced a dataset's ``base`` rows.
+    """The conversion that produced a dataset's ``base`` dicts.
 
     ``pair_key`` is the column label (``fx_EURUSD``); ``factor`` is the aligned
     series, gap-intact, exactly as it was used for the conversion.
@@ -33,13 +33,13 @@ class FxFactor:
 
 @dataclass(frozen=True)
 class StructureDataset:
-    """One report's structure rows, in both currency views.
+    """One report's structure data, in both currency views.
 
     ``base`` is the converted view every report reads by default.  ``local``
     holds the same structures in their own currency and exists for
     ``by_underlying``, the only report that renders both at once.
 
-    ``fx`` describes the conversion that produced ``base`` -- not the rows in
+    ``fx`` describes the conversion that produced ``base`` -- not the dicts in
     general, since ``local`` was never converted.  It is set only when ``base``
     was converted from a single non-base currency, which is the only case in
     which an ``fx_`` column means anything.
@@ -57,8 +57,8 @@ def extract_structure_data(
     rows = []
     for trade in trade_history:
         # Every structure the trade ever held -- closed ones included.  Its
-        # P&L is history, so the report's row set is the full life of the
-        # trade, not whatever is still live today.
+        # P&L is history, so the report's structure data covers the full
+        # life of the trade, not whatever is still live today.
         for structure in trade.structure_history:
             leg_series = []
             for leg_state in structure.legs:
@@ -154,10 +154,10 @@ def extract_structure_data(
             cost_aligned = cost_series.reindex(
                 gross.index, fill_value=0.0,
             )
-            # Ids, not live objects: a row is a report input, and a report
-            # that needs a trade's dates reads them here instead of walking
-            # back into the trade graph.  The trade's entry date, not the
-            # structure's: they diverge for an extended trade, and the
+            # Ids, not live objects: a structure dict is a report input, and a
+            # report that needs a trade's dates reads them here instead of
+            # walking back into the trade graph.  The trade's entry date, not
+            # the structure's: they diverge for an extended trade, and the
             # structure's own date is the first label of its P&L series.
             row = {
                 "trade_id": trade.trade_id,

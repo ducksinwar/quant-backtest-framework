@@ -1,4 +1,4 @@
-"""Converting structure rows to the base currency, cumulative-spot method.
+"""Converting the structure data to the base currency, cumulative-spot method.
 
 The series being converted are daily P&L; converting them day by day would
 drop the FX P&L on the running position, so the cumulative local series is
@@ -25,7 +25,7 @@ def build_base_structure_data(
     td_index = pd.Index(trading_days, dtype=object)
     base_structure_data: list[dict] = []
 
-    # Both copy sites below build a new row mapping over the *same* Series
+    # Both copy sites below build a new structure dict over the *same* Series
     # objects.  That sharing is intended: conversion only rebinds keys on
     # the copy, and no consumer mutates a series in place -- reports read,
     # reindex and sum them -- so a deep copy would buy nothing but memory.

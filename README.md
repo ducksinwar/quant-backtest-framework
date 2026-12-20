@@ -83,7 +83,7 @@ spec = {
 
 ## Documentation
 
-[ARCHITECTURE.md](ARCHITECTURE.md) is the specification of the `backtester` package; [DECISIONS.md](DECISIONS.md) records the settled decisions with the alternatives that were rejected.
+[ARCHITECTURE.md](ARCHITECTURE.md) is the specification of the `backtester` package; [DECISIONS.md](DECISIONS.md) records the settled decisions with the alternatives that were rejected; [CHANGELOG.md](CHANGELOG.md) records the release history.
 
 ## License
 

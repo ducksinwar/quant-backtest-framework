@@ -91,9 +91,10 @@ class ByUnderlyingReport(BaseReport):
 
                 sub_results: dict[str, pd.DataFrame] = {}
 
-                # Both fields are the same rows here: a sub-report is scoped to
-                # one underlying in one view, so there is no converted copy to
-                # carry.  `.base` is therefore not a currency claim.
+                # Both fields hold the same structure dicts here: a sub-report
+                # is scoped to one underlying in one view, so there is no
+                # converted copy to carry.  `.base` is therefore not a
+                # currency claim.
                 sub_dataset = StructureDataset(
                     local=group, base=group, fx=sub_fx,
                 )

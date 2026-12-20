@@ -24,9 +24,9 @@ class BaseReport(ABC):
     ) -> dict[str, pd.DataFrame]:
         """Render this report's frames from *dataset*.
 
-        ``dataset`` is the report boundary: it carries the structure rows in
+        ``dataset`` is the report boundary: it carries the structure data in
         both currency views plus, when applicable, the one ``FxFactor`` those
-        ``base`` rows were converted with.  A report reads what it needs and
+        ``base`` dicts were converted with.  A report reads what it needs and
         ignores the rest -- ``dataset.base`` is the converted view,
         ``by_underlying`` is the one report that also reads ``dataset.local``,
         and ``dataset.fx`` is ``None`` wherever no conversion happened.

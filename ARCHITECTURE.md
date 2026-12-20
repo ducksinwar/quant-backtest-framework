@@ -45,10 +45,10 @@ The specification of the `backtester` package: how the six layers are shaped (Pa
     - [Commit](#commit)
     - [Backtester](#backtester)
   - [Analysis](#analysis)
-    - [StructureDataset](#structuredataset)
-    - [BaseCurrency](#basecurrency)
-    - [MissingData](#missingdata)
     - [CostModel](#costmodel)
+    - [StructureDataset](#structuredataset)
+    - [MissingData](#missingdata)
+    - [BaseCurrency](#basecurrency)
     - [Reports](#reports)
     - [SpecValidation](#specvalidation)
     - [ReportWriter](#reportwriter)
@@ -78,7 +78,7 @@ The system is a research backtester. A strategy (the signal) emits action groups
 - **Fill** means execute an order. **Block** means execute none of the group's orders. **Commit** is the step that records fills as position changes.
 - A position's **mark** is its last recorded price. **P&L** means profit and loss.
 
-One loop day has four steps, in the order they run: mark the book and write P&L, emit and then execute, measure risk, and move to the next day. Each step consumes only what the step before it has already written. That is what fixes the order. Today's P&L is the move from yesterday's mark, so marking comes first. The signal may see nothing after T-1, so the loop hands it a `DataView` limited to dates on or before T-1 and a book of its own positions as of T-1. Risk at T must include the positions opened today, so risk comes after commit. Step 2 is the whole pipeline — emit, append, synthesise, convert, fill-or-block, commit — and the diagram below expands it.
+One loop day has four steps, in the order they run: mark the book and write P&L, emit and then execute, measure risk, and move to the next day. Each step consumes only what the step before it has already written. That is what fixes the order. Today's P&L is the move from yesterday's mark, so marking comes first. The signal may see nothing after T-1, so the loop hands it a `DataView` limited to dates on or before T-1 and a `PositionBook` snapshot of its positions as of T-1, built after risk at the end of the previous loop day (an empty book on day 1). Risk at T must include the positions opened today, so risk comes after commit. Step 2 is the whole pipeline — emit, append, synthesise, convert, fill-or-block, commit — and the diagram below expands it.
 
 One loop day, in the order the loop runs it. Step 2 is expanded: it is the pipeline, and the vintage line falls inside it.
 
@@ -87,8 +87,8 @@ step 1  mark and P&L, backward: price each leg at T -> append its daily P&L, hol
         last mark on NaN
 step 2  emit, then execute (vintage line inside)
         decision side (<= T-1): DataFeed -> DataView (cut off at T-1) ->
-          signal.generate_action_groups -> ActionGroup[] -> ActionGroupLog
-          append_many -> Synthesis.run (add-only)
+          signal.generate_action_groups(data_view, action_group_log, position_book)
+          -> ActionGroup[] -> ActionGroupLog append_many -> Synthesis.run (add-only)
         ---- vintage line ----
         order side: build_order_groups (resolve_instrument at trade_date T;
           OrderLeg(side, quantity, contract)) -> OrderMappingBuilder
@@ -96,14 +96,10 @@ step 2  emit, then execute (vintage line inside)
         ExecutionBackend.execute_group (complete_contract, price, fill | block)
           -> ExecutionGroupLog.append + ActionGroupRecord.finalize -> commit
 step 3  risk, forward: risk_measures at T, on the post-commit book
+        -> build_position_book(active_trades, T): the snapshot the next day's
+        signal reads (day 1 reads the initial empty PositionBook)
 step 4  next day
 ```
-
-Commit is where fills become positions. It reads the action record's fills through the ownership mapping (`OrderMappingBuilder`), the builder that conversion wrote. That builder has the same lookups as the final `OrderMapping`. Commit applies the fills to the trade, the structure and the leg.
-
-The vintage line marks the boundary between data from T-1 or earlier and data from day T. Conversion may use `trade_date = T` for calendar arithmetic only, for example to compute a tenor's maturity. It may not read day T's market data: any market data read there must name `as_of` on or before T-1.
-
-An outcome is decided once, at the execution boundary: everything before it states what is wanted, and everything after it records what happened. Synthesis only adds: a rule appends its groups to the day's decisions and cannot edit a group already logged.
 
 Governing decisions: [D-009](DECISIONS.md#d-009-a-synthesis-rule-appends-it-never-edits-a-decision), [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-014](DECISIONS.md#d-014-vintage-boundary).
 
@@ -115,7 +111,7 @@ Governing decisions: [D-009](DECISIONS.md#d-009-a-synthesis-rule-appends-it-neve
 - **Missing price.** A missing price records `NaN` and keeps the previous mark. The next valid day's P&L then carries the whole move.
 - **Return-centric P&L.** A leg stores its daily P&L change and never a cumulative balance. Every total is derived from the series.
 - **No validation stage.** There is no separate outcome or rejection record. A group fills or blocks wholly at the execution boundary, and a missing price becomes a blocked group.
-- **One signal per run.** A run has one signal. It is identified by its own object, not by a strategy id.
+- **One signal per run.** A run has one signal. Its identity is the signal object itself.
 - **Backtest or live session.** The same loop code runs for a backtest or a live session. Only the execution backend — the adapter that fills or blocks orders — is exchanged.
 
 Governing decisions: [D-002](DECISIONS.md#d-002-pnl-is-return-centric), [D-003](DECISIONS.md#d-003-a-missing-price-appends-nan-and-holds-the-mark), [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer), [D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance), [D-014](DECISIONS.md#d-014-vintage-boundary).
@@ -176,14 +172,14 @@ Governing decisions: [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decid
 
 | rank | layer | files | lines | holds | may import |
 |---|---|---|---|---|---|
-| 6 | `analysis` | 20 | 2,297 | report datasets, currency, cost, reports | `engine`, `signals`, `pipeline`, `book`, `market` |
+| 6 | `analysis` | 20 | 2,298 | report datasets, currency, cost, reports | `engine`, `signals`, `pipeline`, `book`, `market` |
 | 5 | `engine` | 6 | 733 | config, the loop, commit, the result | `signals`, `pipeline`, `book`, `market` |
-| 4 | `signals` | 2 | 77 | the alpha interface | `pipeline`, `book`, `market` |
+| 4 | `signals` | 2 | 77 | the signal interface | `pipeline`, `book`, `market` |
 | 3 | `pipeline` | 10 | 1,863 | actions, orders, conversion, execution, logs | `book`, `market` |
 | 2 | `book` | 5 | 422 | leg, structure, trade, T-1 read model | `market` |
 | 1 | `market` | 14 | 1,262 | contracts, calendars, data, views, pricers | nothing above it |
 
-57 files (each layer's package `__init__` included) and 6,654 lines, plus the unranked package entry point `backtester/__init__.py` above them all.
+57 files (each layer's package `__init__` included) and 6,655 lines, plus the unranked package entry point `backtester/__init__.py` above them all.
 
 `tests/test_architecture.py` parses the package's static runtime imports and fails on any upward edge it finds. Dynamic imports (`importlib.import_module`, `__import__`, string targets passed to monkeypatch) are outside its reach.
 
@@ -204,9 +200,10 @@ Governing decisions: [D-020](DECISIONS.md#d-020-no-module-imports-upward-at-runt
 
 - Equity spot is the only instrument priced end to end. The `Contract` fields and `BasePricer` interface already accommodate futures, options, FX forwards and swaps; none of them is priced.
 - P&L decomposition is not built. The risk step computes risk measures at day T after commit and stores them. A P&L decomposition on day T would read the stored T-1 values for attribution, and no P&L calculator consumes them.
-- Purged walk-forward validation and the deflated Sharpe ratio (DSR) check.
-- A live broker adapter: the execution boundary `ExecutionBackend` exists, and only `SimulatedExecution` implements it.
-- A SQL backend and point-in-time data.
+- Purged walk-forward validation and the deflated Sharpe ratio (DSR) check are not built.
+- A live broker adapter is not built: the execution boundary `ExecutionBackend` exists, and only `SimulatedExecution` implements it.
+- A SQL backend, half-day sessions and point-in-time data are not built.
+- Resuming a run is not implemented.
 
 Governing decisions: [D-006](DECISIONS.md#d-006-currency-conversion-is-post-processing), [D-013](DECISIONS.md#d-013-cost-derives-from-the-execution-log).
 
@@ -249,9 +246,9 @@ A `Contract` is the resolved identity of one instrument: seven named fields and 
 
 **`params` holds terms, never identity.** The dictionary is populated from the `ContractSpec`'s terms and nothing else: `LegInput.params` is `dict(spec.params)`. The seven identity fields (`class_ticker`, `ticker`, `underlying`, `asset_class`, `instrument`, `multiplier`, `currency`) are separate `LegInput` fields, so they never reach it. `ContractSpec` refuses keys naming identity or internal leg-dict fields (`size`, `tags`, `structure_id`, `leg_id`) at construction, so the converter cannot emit one. `pricer.complete_contract` writes a T-live term — an OTC option's `strike`, say — here at execution. It never becomes a base field, which is what keeps it inside the pricer's cache key.
 
-The mapping is frozen: `_FrozenParams` is a shallow-frozen `dict` subclass whose mutators raise `TypeError`, so `Contract` is not hashable. The backtester never inspects `params`; only the pricer does. The one pricer that ships resolves no term and writes none, so `params` is `{}`: equity spot is the only instrument priced end to end, and the ticker is sufficient for it. Another asset class would put its terms here — a strike, a maturity — rather than add new `Contract` fields, but none of those term sets is settled and none of them is priced (see [Scope](#scope)).
+The mapping is frozen: `_FrozenParams` is a shallow-frozen `dict` subclass whose mutators raise `TypeError`, so `Contract` is not hashable. The backtester never inspects `params`; only the pricer does. The shipped pricer resolves no term and writes none; `_build_contract` still copies `params` from the `LegInput`, so any terms the `ContractSpec` supplied are carried unchanged and `params` is `{}` only when the spec carried none. Equity spot is the only instrument priced end to end, and the ticker is sufficient to price it. Another asset class would put its terms here — a strike, a maturity — rather than add new `Contract` fields, but none of those term sets is settled and none of them is priced (see [Scope](#scope)).
 
-**Ticker selection is upstream, and nothing selects one yet.** A `ContractSpec` names its `ticker`; conversion resolves terms and never picks a symbol. The planned case is a product root given with a term instead — `ES` with the near contract — where something has to turn that pair into `ESZ26`. That resolution belongs upstream, in synthesis or in the signal, where the view is already clamped to T-1. If it ever moves into conversion, it must arrive with an explicit `as_of` of T-1, because which contract counts as near depends on the date, and conversion runs at T.
+**Ticker selection is upstream, and nothing selects one.** A `ContractSpec` names its `ticker`; conversion resolves terms and never picks a symbol. The planned case is a product root given with a term instead — `ES` with the near contract — where something has to turn that pair into `ESZ26`. That resolution belongs upstream, in synthesis or in the signal, where the view is already clamped to T-1. If it ever moves into conversion, it must arrive with an explicit `as_of` of T-1, because which contract counts as near depends on the date, and conversion runs at T.
 
 **Two states, one type.** A `Contract` is either **partially resolved** or **completed**. The partial one is produced at conversion from a `ContractSpec` and carries the T-1-resolvable identity fields and terms; T-live terms stay absent from `params` until `complete_contract` adds them at execution. The completed one is produced at execution by `complete_contract`, which returns a new frozen instance (`dataclasses.replace`) for pricers that declare T-live terms. The partial is superseded, never mutated. An instrument with no T-live term is complete after conversion, and completion is a no-op; equity is the one that ships. Which terms are T-live is a per-pricer policy.
 
@@ -259,7 +256,7 @@ The mapping is frozen: `_FrozenParams` is a shallow-frozen `dict` subclass whose
 
 ### DataFeed
 
-The **DataFeed** is one concrete class between the research engine and any physical storage. It delegates to a swappable, **raw** backend: the backend behind it is the only code that knows whether the data lives in CSV files, a SQLite database, a PostgreSQL cluster or a Bloomberg session, and `DataFeed` delegates the four backend methods. The first backend is a `CsvBackend`. How the feed is wired into a run is in [Constructing a run](#constructing-a-run).
+The **DataFeed** (`backtester/market/data/data_feed.py`) is one concrete class between the research engine and any physical storage. It delegates to a swappable, **raw** backend: the backend behind it is the only code that knows whether the data lives in CSV files, a SQLite database, a PostgreSQL cluster or a Bloomberg session. `DataFeed` calls the four backend methods: it exposes three forwarding methods (`get_holiday_dates`, `get_series_calendar`, `get_instrument_metadata`), while `get_raw_series` is called inside the feed's read methods. The first backend is a `CsvBackend`. How the feed is wired into a run is in [Constructing a run](#constructing-a-run).
 
 **The split.** The backend returns stored rows and reference metadata verbatim. The feed applies the series' data calendar: `get_value` returns `None` for a calendar-invalid day even when the raw file has a row, and `get_series` reindexes to the calendar-valid days in range, with `NaN` where no observation. Keeping that orchestration in the feed is what lets a future `SqlBackend` stay a dumb storage adapter. A backend supplies four methods — `get_raw_series`, `get_holiday_dates`, `get_series_calendar` and `get_instrument_metadata` — and any object implementing them can serve. `get_value`, `get_series` and `get_latest_observation` are not backend methods; they are the feed's own contract.
 
@@ -289,7 +286,7 @@ class DataFeed:
 
 **The reads:**
 
-- `dataset` is a logical name. `eod_prices` is the only one served today, and any other name raises `ValueError` (`data_feed.py:22`).
+- `dataset` is a logical name. `eod_prices` is the only one served, and any other name raises `ValueError`.
 - `get_holiday_dates(code)` returns the full holiday set for a calendar code as an immutable `frozenset[str]` of `YYYY-MM-DD` dates. It is a method of its own, not a dataset read through `get_series` ([D-023](DECISIONS.md#d-023-holiday-dates-are-read-by-their-own-method-not-as-a-dataset)); one backend and one storage path serve both market data and holiday calendars ([D-008](DECISIONS.md#d-008-one-feed-serves-market-data-and-holiday-calendars)).
 - `get_latest_observation(dataset, cutoff, ticker)` returns `(price, date)` for the most recent actual observation at or before `cutoff`, walking the raw rows backwards under the same calendar masking as `get_series`. The sizing path reads one observation through it; `get_series` remains the dense contract for windowed reads. Where two rows share a date, the walk returns the later one, and `reindex` in `get_series` raises instead ([D-024](DECISIONS.md#d-024-the-latest-observation-is-read-from-the-raw-rows-it-does-not-build-the-dense-series)). A series is never forward-filled: this lookup returns the last real observation at or before the cutoff; the DataView reads use this same lookup (see [DataView](#dataview)).
 - A `None` bound in `get_series` is accepted and extends that side of the range to the raw index's own extent; both bounds `None` returns the full calendar-valid series.
@@ -298,33 +295,33 @@ class DataFeed:
 
 - Missing reference data raises `FileNotFoundError`: an unknown calendar code, a ticker with no series row, or a `ClassTicker` with no instrument row.
 - A missing price never raises: `get_value` returns `None`, `get_series` returns `NaN` for a day with no price or an empty series if the file is absent, and `get_latest_observation` falls back to an earlier observation, or `(None, None)` when there is no earlier one ([D-025](DECISIONS.md#d-025-missing-reference-data-raises-missing-market-data-degrades)); the feed never forward-fills a calendar-valid day, so the gap stays `NaN` in the dense index.
-- A pricer returns `None` for an instrument that depends on a missing input. The backtester records `NaN` in the leg's P&L for that day and leaves `current_price` unchanged (see [Backtester](#backtester)).
+- A pricer returns `None` for an instrument that depends on a missing input; the P&L step handles that `None` (see [PnL](#pnl) and [LegState](#legstate)).
 
 **Lifecycle:**
 
 - The caller builds one `DataFeed` and passes it through `BacktestConfig`; every provider, pricer and view in the run shares it.
-- Extra keyword arguments travel through `**params` to the backend unchanged: a source selector such as `source='bloomberg'` or `'refinitiv'`, or an observation time such as `observation_time='ny_close'`. `CsvBackend` accepts them and ignores them (`csv_backend.py:109`), and no caller passes one today. This is an extension point for a backend that distinguishes a source or an observation time.
+- Extra keyword arguments travel through `**params` to the backend unchanged: a source selector such as `source='bloomberg'` or `'refinitiv'`, or an observation time such as `observation_time='ny_close'`. `CsvBackend` accepts them and ignores them, and no caller passes one. This is an extension point for a backend that distinguishes a source or an observation time.
 
 ### CsvBackend
 
-`CsvBackend` is the storage adapter that a future `SqlBackend` replaces, and the only backend built: a source is a `CsvBackend(base_dir)` wrapped in a `DataFeed`, and a different source would be another backend behind the same feed. `get_raw_series` returns every stored row verbatim. The reference and holiday CSVs are read here, once per instance. The equity price files hold adjusted closes, with splits and dividends already applied; dates are `YYYY-MM-DD`.
+`CsvBackend` (`backtester/market/data/csv_backend.py`) is the storage adapter that a future `SqlBackend` replaces, and the only backend built: a source is a `CsvBackend(base_dir)` wrapped in a `DataFeed`, and a different source would be another backend behind the same feed. `get_raw_series` returns every stored row verbatim. The reference and holiday CSVs are read here, once per instance. The equity price files hold adjusted closes, with splits and dividends already applied; dates are `YYYY-MM-DD`.
 
 - **Reference data via the same contract.** `get_series_calendar(ticker)` returns the series' data calendar code. `get_instrument_metadata(class_ticker)` returns `{underlying, asset_class, instrument, currency, multiplier, tradable_calendar}`; the `ClassTicker` is the lookup key and is not included. Both **raise** `FileNotFoundError` for a missing row: reference data is a configuration identifier, not a ticker to degrade on.
 - **Reference files.** `series_meta.csv` holds `ticker,calendar`; `instruments.csv` holds `class_ticker,underlying,asset_class,instrument,currency,multiplier,tradable_calendar`. Both sit at the backend base dir; duplicate tickers in `series_meta.csv` and duplicate class tickers in `instruments.csv` are rejected with `ValueError` at load. Example rows live under `market_data/`, test fixtures under `tests/test_data/`.
 - **Holiday files.** One file per calendar code at `{backend base_dir}/holidays/{CODE}.csv`: a `date` header and one `YYYY-MM-DD` non-trading day per row. `CsvBackend` owns this convention, as it owns `<TICKER>_eod.csv`.
-- **Reading them.** The `date` column is read by name, never by position. Dates are normalised with `pd.to_datetime(...)` and `strftime('%Y-%m-%d')`, then de-duplicated into a `frozenset`. An empty date cell raises `ValueError`. Extra columns in holiday files warn once per file per backend instance; the warning is attributed to the provider method that asked for holidays, not the consumer's call site, and the columns are otherwise ignored. Half-days and point-in-time data as of a past date are out of scope.
+- **Reading them.** The `date` column is read by name, never by position. Dates are normalised with `pd.to_datetime(...)` and `strftime('%Y-%m-%d')`, then de-duplicated into a `frozenset`. An empty date cell raises `ValueError`. Extra columns in holiday files warn once per file per backend instance; the warning is attributed to the provider method that asked for holidays, not the consumer's call site, and the columns are otherwise ignored.
 - **Caching:** per code, in the backend, consistent with price-series caching. The cache is a **separate namespace** from prices. A ticker and a calendar code may share a name, the NYSE ticker `DE` against the German calendar code, so one dictionary would let one dataset return the other's object. The separation is structural, not conventional.
 
 ### CalendarProvider
 
-The `CalendarProvider` is a shared service that resolves trading-day calendars for the backtester and for signals (see [BaseSignal](#basesignal)). It is **I/O-free**: it holds no directory, no file handles and no cache. `CalendarProvider(data_feed)` takes the feed, so holiday dates are served by the same feed and backend as price series and read through `get_holiday_dates` (see [DataFeed](#datafeed)); calendar semantics — the business-day base, union and intersection arithmetic, and `"all"` handling — live here.
+The `CalendarProvider` (`backtester/market/calendar_provider.py`) is a shared service that resolves trading-day calendars for the backtester and for signals (see [BaseSignal](#basesignal)). It is **I/O-free**: it holds no directory, no file handles and no cache. `CalendarProvider(data_feed)` takes the feed, so holiday dates are served by the same feed and backend as price series and read through `get_holiday_dates` (see [DataFeed](#datafeed)); calendar semantics — the business-day base, union and intersection arithmetic, and `"all"` handling — live here.
 
 **Holiday calendar model:**
 
 - Calendars are defined by holiday codes, Bloomberg-style `"US"` and `"HK"` for example; a code maps to a `frozenset` of full non-trading dates served by the backend.
 - An instrument has one calendar code: the `tradable_calendar` on its reference row. Settlement and fixing calendars do not exist, and would belong to the cash-flow and margin work that is out of scope (see [Scope](#scope)).
 
-**Data calendar vs tradable calendar (both are reference data).** Every price series has a **data calendar** and every instrument has a **tradable calendar**, both in reference data, not in per-run configuration. The backend's series table supplies the data calendar, read by `DataFeed.get_series_calendar(ticker)`. The instrument reference table is keyed by the **tradable product**, not by the instrument; its rows supply the tradable calendar that `CalendarProvider.is_instrument_tradable(class_ticker, date)` consumes through `DataFeed.get_instrument_metadata(class_ticker)`. The key is a `ClassTicker`: a product root (`ES`), a spot symbol (`SPY`) or an option root; a contract code may currently act as its own class key, until futures resolution lands. The two calendars may differ: a data-only series such as VIX has a data calendar but no instrument row, so it is readable and not tradable.
+**Data calendar vs tradable calendar (both are reference data).** Every price series has a **data calendar** and every instrument has a **tradable calendar**, both in reference data, not in per-run configuration. The backend's series table supplies the data calendar, read by `DataFeed.get_series_calendar(ticker)`. The instrument reference table is keyed by the **tradable product**, not by the instrument; its rows supply the tradable calendar that `CalendarProvider.is_instrument_tradable(class_ticker, date)` consumes through `DataFeed.get_instrument_metadata(class_ticker)`. The key is a `ClassTicker`: a product root (`ES`), a spot symbol (`SPY`) or an option root; a contract code may act as its own class key, until futures resolution lands. The two calendars may differ: a data-only series such as VIX has a data calendar but no instrument row, so it is readable and not tradable.
 
 **The calendar kinds:**
 
@@ -340,24 +337,27 @@ The `CalendarProvider` is a shared service that resolves trading-day calendars f
 
 - `trading_days(holiday_codes, start, end) -> list[str]` returns the **union** calendar for simulation, inclusive of both `start` and `end`.
 - `is_valid_day(holiday_code, date) -> bool` is the single-code check.
-- `next_valid_day(holiday_code, date) -> str` returns the first valid day strictly after `date`. Nothing calls it today: it is there for pricers and for futures rolls, neither of which is built.
-- `prev_valid_day(holiday_code, date) -> str` returns the last valid day strictly before `date`. It is the mirror of `next_valid_day`; nothing calls it yet, and it exists for a consumer that needs to walk a calendar backwards.
+- `next_valid_day(holiday_code, date) -> str` returns the first valid day strictly after `date`. Nothing calls it: it is there for pricers and for futures rolls, neither of which is built.
+- `prev_valid_day(holiday_code, date) -> str` returns the last valid day strictly before `date`. It is the mirror of `next_valid_day`; nothing calls it, and it exists for a consumer that needs to walk a calendar backwards.
 - `is_instrument_tradable(class_ticker, date) -> bool` resolves the product's `tradable_calendar` code from `DataFeed.get_instrument_metadata` and delegates to `is_valid_day`.
 
 **Semantics:**
 
 - Nothing is decided at construction: the provider stores no calendar settings, so every answer depends on the arguments of the call. The simulation loop passes `BacktestConfig.simulation_calendar_codes`; the signal's `is_tradable` gate passes the class tickers it is checking, and each code comes from that ticker's reference row (see [BaseSignal](#basesignal)). There is no per-run ticker-to-code map.
-- With `None` or `[]`, `trading_days` returns every Mon-Fri business day in range and never asks the backend for a calendar: no code is resolved and no holiday file is opened. That is an explicit declaration that the run has no holiday calendars, not a fallback and not a misconfiguration, so nothing is warned. `"all"` returns every calendar day, weekends included, and short-circuits before any backend call, so `all.csv` is never requested and `"all"` is never modelled as an empty holiday set, which would wrongly drop weekends.
+- With `None` or `[]`, `trading_days` returns every Mon-Fri business day in range and never asks the backend for a calendar: no code is resolved and no holiday file is opened. That is an explicit declaration that the run has no holiday calendars, not a fallback and not a misconfiguration, so nothing is warned.
+- `"all"` returns every calendar day, weekends included, and short-circuits before any backend call, so `all.csv` is never requested and `"all"` is never modelled as an empty holiday set, which would wrongly drop weekends.
 - An unknown calendar code raises `FileNotFoundError` naming the code and the expected file path; a `ClassTicker` with no instrument reference row raises `FileNotFoundError` naming the class ticker and `instruments.csv`. Both are configuration identifiers, so a typo must be reported, not resolved: an unknown code read as empty would trade through a closed market, while read as closed it would suppress every emission for that instrument; neither would say what had happened.
 - **Ordering:** for every code other than `"all"`, the holiday set is resolved before any weekend or membership test, so an unknown or empty code raises on any date, including a Saturday or Sunday, where a weekend short-circuit would return `False` and hide the typo.
 - All per-code methods normalize the input exactly once through `_calendar_day`, truncating any time component. `"2024-01-04 23:00:00"` therefore behaves exactly as `"2024-01-04"`, and the time part never leaks into `next_valid_day`'s offset arithmetic or returned value.
-- **Union semantics:** the union of per-code trading days equals business days minus the **intersection** of all codes' holiday sets. A day is dropped only if it is a holiday in *every* listed code, and a holiday that falls on a weekend is ignored because it is not in the business-day base.
+- **Union semantics:** the union of per-code trading days equals business days minus the **intersection** of all codes' holiday sets.
+- A day is dropped only if it is a holiday in *every* listed code, and a holiday that falls on a weekend is ignored because it is not in the business-day base.
 - **Iteration guard:** `next_valid_day` and `prev_valid_day` each raise `RuntimeError` if no valid day is found within 1000 days, so a malformed or empty calendar cannot loop forever.
-- **One helper does the arithmetic.** `is_valid_calendar_day(date, holidays)` is a module-level function in `calendar_provider.py` that answers whether a date is a weekday not in the holiday set it was handed. It keeps no state and reads no storage, because the set is passed in. Four places use it: `CalendarProvider.is_valid_day`, `DataFeed.get_value`, `DataFeed.get_series` and `DataFeed.get_latest_observation`. Each handles `"all"` before calling it: three branch on that code, and `get_latest_observation` passes no holiday set at all, so the helper always receives a real code's set and needs no special case.
+- **One helper does the arithmetic.** `is_valid_calendar_day(date, holidays)` is a module-level function in `calendar_provider.py` that answers whether a date is a weekday not in the holiday set it was handed. It keeps no state and reads no storage, because the set is passed in.
+- Four places use it: `CalendarProvider.is_valid_day`, `DataFeed.get_value`, `DataFeed.get_series` and `DataFeed.get_latest_observation`. Each handles `"all"` before calling it: three branch on that code, and `get_latest_observation` passes no holiday set at all, so the helper always receives a real code's set and needs no special case.
 
 **Consumers and gating:**
 
-- `BaseSignal.is_tradable(date, class_tickers: list[ClassTicker]) -> bool` returns `True` only if every listed class ticker's market is open on `date`; the shipped signal passes a one-element list. Gating is signal-side: the engine has no check stage ([D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer)), so a signal emits nothing on a day its market is closed.
+- `BaseSignal.is_tradable(date, class_tickers: list[ClassTicker]) -> bool` returns `True` only if every listed class ticker's market is open on `date`; the example signal passes a one-element list. Gating is signal-side: the engine has no check stage ([D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer)), so a signal emits nothing on a day its market is closed.
 - An unmapped `ClassTicker` raises `FileNotFoundError` from `get_instrument_metadata`, in conversion (`_new_order_leg`) or in `is_instrument_tradable`. Execution does not check calendars or reference rows: it blocks only when `price()` returns `None`, and a missing `(asset_class, instrument)` configuration raises `ValueError`.
 - The union calendar used for simulation may introduce days on which a given leg's market is closed. Those days are not masked out of the feed; the leg simply has no price ([D-007](DECISIONS.md#d-007-union-calendar-for-the-loop-instrument-calendar-for-gating)).
 
@@ -369,7 +369,7 @@ A typed provider wraps the `DataFeed` and exposes one dataset family in the term
 
 ### DataView
 
-A `DataView` is the window a signal reads market data through, and the only one it gets: the signal holds no feed of its own. The loop builds one per loop day, clamped to `T - 1`, so the loop day's own close is unobservable: `get_price` raises `DataViewCutoffError` for a later `as_of`, and `get_series` end-clamps.
+A `DataView` (`backtester/market/data_view.py`) is the window a signal reads market data through, and the only one it gets: the signal holds no feed of its own. The loop builds one per loop day, clamped to `T - 1`, so the loop day's own close is unobservable: `get_price` raises `DataViewCutoffError` for a later `as_of`, and `get_series` end-clamps.
 
 Series arrive already clean. The feed masks each series against its data calendar and reindexes it, so calendar-invalid rows are gone and a calendar-valid day with no observation stays `NaN`. The view does no calendar math of its own. `get_price` with no `as_of` uses the feed's latest-observation lookup, the last actual observation at or before the cutoff; with an explicit `as_of` it reads that day and raises `DataViewCutoffError` after the cutoff. `reference_price` and `reference_price_date` return the price and date of that same lookup. None of them builds a dense series. `get_series` returns the dense, calendar-valid series over the requested window, end-clamped to the cutoff.
 
@@ -379,16 +379,27 @@ Series arrive already clean. The feed masks each series against its data calenda
 
 ### BasePricer
 
-**BasePricer** is an abstract class. It supplies the pieces every pricer shares: `_build_contract`, which copies a resolved leg into a `Contract`, and the `complete_contract` default. A pricer is constructed with the typed providers it requires and never receives mutable position state: `resolve_instrument` takes a `LegInput`, every other method a `Contract`. It performs no calendar math; the `CalendarProvider` owns that.
+`BasePricer` (`backtester/market/pricers/base_pricer.py`) is an abstract class. It supplies the pieces every pricer shares: `_build_contract`, which copies a resolved leg into a `Contract`, and the `complete_contract` default. A pricer is constructed with the typed providers it requires and never receives mutable position state: `resolve_instrument` takes a `LegInput`, every other method a `Contract`. It performs no calendar math; the `CalendarProvider` owns that.
 
 **The interface:**
 
 - `price(contract, date) -> float | None` returns the mark-to-market price of the contract on that date. It returns `None` when a required market data input is missing, meaning no observation on that calendar-valid day.
-- `risk_measures(contract, date, measures: list[str]) -> dict[str, float] | None` returns one value per requested measure for that contract and date. These are the **additive** risk exposures the engine records, `'delta'`, `'gamma'`, `'vega'` for example. Only quantities that can be summed across the legs of a structure belong here; anything non-additive (curve points, forwards, vols, rates) is a pricing input, reported by `pricing_inputs`. Values are per unit, like `price()`, and additive across legs; the engine scales each by `multiplier * current_size`, calls the method only when the asset class requests at least one measure, and raises `ValueError` when a returned dict omits a requested measure, so an empty dict is never a way to say nothing is needed (see [Risk](#risk)). A `None` return is the sanctioned data-missing signal. No shipped pricer supplies one: `EquityPricer` returns an empty dict.
-- `resolve_instrument(leg: LegInput, trade_date: str) -> Contract | None` turns a leg into a `Contract` at conversion, with every resolvable field already set. All instrument-specific resolution happens here, which is what keeps the backtester generic. The input is the `LegInput` built from a `ContractSpec` (see [OrderConversion](#orderconversion)): the seven identity fields, typed and stamped from reference data, plus the spec's terms in `params`, in that order. The method copies identity straight across and resolves the terms it can, and it filters no key, because nothing but a term can arrive in `params`. `trade_date` is a **calendar anchor, not a decision date**: conversion may use T for settlement arithmetic and may not read T-live market data (see [Important conventions](#important-conventions)); a pricer that needs T-1 reference data takes an explicit `as_of` instead. A `None` return means the required reference data was unavailable, which the converter treats as a conversion error and raises `ValueError`. The entry price is not part of this method; `price()` supplies it separately. Only `EquityPricer` implements this today: it copies the identity and adds nothing, because an equity has no terms.
+- `risk_measures(contract, date, measures: list[str]) -> dict[str, float] | None` returns one value per requested measure for that contract and date.
+- These are the **additive** risk exposures the engine records, `'delta'`, `'gamma'`, `'vega'` for example. Only quantities that can be summed across the legs of a structure belong here; anything non-additive (curve points, forwards, vols, rates) is a pricing input, reported by `pricing_inputs`.
+- Values are per unit, like `price()`, and additive across legs; the engine scales each by `multiplier * current_size`, calls the method only when the asset class requests at least one measure, and raises `ValueError` when a returned dict omits a requested measure, so an empty dict is never a way to say nothing is needed (see [Risk](#risk)).
+- A `None` return is the sanctioned data-missing signal. No shipped pricer supplies one: `EquityPricer` returns an empty dict.
+- `resolve_instrument(leg: LegInput, trade_date: str) -> Contract | None` turns a leg into a `Contract` at conversion, with every resolvable field already set. All instrument-specific resolution happens here, which is what keeps the backtester generic.
+- The input is the `LegInput` built from a `ContractSpec` (see [OrderConversion](#orderconversion)): the seven identity fields, typed and stamped from reference data, plus the spec's terms in `params`, in that order. The method copies identity straight across and resolves the terms it can, and it filters no key, because nothing but a term can arrive in `params`.
+- `trade_date` is a **calendar anchor, not a decision date**: conversion may use T for settlement arithmetic and may not read T-live market data (see [Invariants](#important-conventions)); a pricer that needs T-1 reference data takes an explicit `as_of` instead.
+- A `None` return means the required reference data was unavailable, which the converter treats as a conversion error and raises `ValueError`. The entry price is not part of this method; `price()` supplies it separately.
+- Only `EquityPricer` implements `resolve_instrument`: it copies the identity and adds nothing, because an equity has no terms.
 - `complete_contract(contract, date) -> Contract` runs at execution, for terms that are only known then. The default returns the contract unchanged, which is what `EquityPricer` uses; a pricer that has such a term overrides it and decides for itself when the term is needed.
-- `pricing_inputs(contract, date) -> dict[str, float] | None` reports what the price was computed from that cannot be summed across legs: raw observations such as implied vol, forwards and rates, and counterfactual valuations — a price computed at one date from another date's curve. It is the counterpart of `risk_measures`, which holds only additive exposures. Values are per unit, and whatever `price()` already returns must not be repeated here. The engine calls it only when `record_pricing_inputs = True` and stores the result on the leg. A `None` return means the price could not be computed for missing data. Recording is optional: a pricer with nothing to report returns an empty dict, which is what `EquityPricer` does.
-- `compute_cost_exposure(contract, date: str) -> dict[str, float] | None` is a **pricer capability** that returns per-unit cost metrics, `"notional_per_unit"`, `"vega_per_contract"`, `"dv01_per_unit"` for example. The framework never calls it and never stores its result on a log record; a cost calculator may call it internally, and that use is the cost model's concern. It returns `None` when the required market data is unavailable.
+- `pricing_inputs(contract, date) -> dict[str, float] | None` reports what the price was computed from that cannot be summed across legs: raw observations such as implied vol, forwards and rates, and counterfactual valuations — a price computed at one date from another date's curve.
+- It is the counterpart of `risk_measures`, which holds only additive exposures. Values are per unit, and whatever `price()` already returns must not be repeated here.
+- The engine calls it only when `record_pricing_inputs = True` and stores the result on the leg. A `None` return means the price could not be computed for missing data.
+- Recording is optional: a pricer with nothing to report returns an empty dict, which is what `EquityPricer` does.
+- `compute_cost_exposure(contract, date: str) -> dict[str, float] | None` is a **pricer capability** that returns per-unit cost metrics, `"notional_per_unit"`, `"vega_per_contract"`, `"dv01_per_unit"` for example.
+- The framework never calls it and never stores its result on a log record; a cost calculator may call it internally, and that use is the cost model's concern. It returns `None` when the required market data is unavailable.
 
 **Caching (forward design).** No shipped pricer caches; `EquityPricer` has no cache.
 
@@ -401,7 +412,7 @@ The backtester never needs to know *how* the pricer gets its inputs. It calls th
 
 ### EquityPricer
 
-`EquityPricer` is the only concrete pricer. It prices a spot equity from the adjusted close its provider returns. It has no cache.
+`EquityPricer` (`backtester/market/pricers/equity_pricer.py`) is the only concrete pricer. It prices a spot equity from the adjusted close its provider returns. It has no cache.
 
 - `resolve_instrument(leg, trade_date)` returns `_build_contract(leg)`: identity copied, no terms resolved.
 - `price(contract, date)` calls the provider with `contract.ticker.value` and the date, returning `None` when missing.
@@ -427,7 +438,7 @@ The book objects hold position; emitted events live in the action and execution 
 - `daily_total_pnl: list[float]` - daily P&L increments, never a cumulative balance ([D-002](DECISIONS.md#d-002-pnl-is-return-centric)). Creation appends `0.0`; each subsequent loop day appends `(price_today - current_price) * contract.multiplier * current_size` when a price exists, otherwise `NaN`. All cumulative figures are derived by consumers.
 - `risk_measures: dict[str, list[float]]` - per-measure series. Pricer methods return per-unit values; the engine's risk step stores position-level values in local currency scaled by `contract.multiplier * current_size` for active legs. On a day the pricer returns `None`, `append_day` appends `NaN` to each existing series; it does not create keys from an empty dict. When a structure closes, [Commit](#commit) appends `0.0` to each existing risk series on its legs before the risk step; the structure has left active trading, so the risk step does not see it. Stored values are additive across legs.
 - `pricing_inputs: dict[str, list[float]]` - raw pricing inputs per key, written only when `AssetClassConfig.record_pricing_inputs` is true: at leg creation for the keys the pricer returns, and each day by the P&L step via `append_day`. No P&L calculation, report or `Summary` reads it.
-- `tags: list[str] | None` - optional labels copied from `LegSpec.tags` at creation. They do not affect pricing, the loop, cost or report rows. They are carried into `LegSnapshot.tags` for signal-facing inspection; the structure dataset and trade summary read structure/trade tags, not leg tags ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
+- `tags: list[str] | None` - optional labels copied from `LegSpec.tags` at creation. They do not affect pricing, the loop, cost or reports. They are carried into `LegSnapshot.tags` for signal-facing inspection; the structure dataset and trade summary read structure/trade tags, not leg tags ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
 
 `append_day(store, today, prior_len)` appends one day's values to a per-leg series store. A key not yet in the store is created with `prior_len` leading `NaN`s (one per earlier day) before today's value is appended; an existing key omitted from `today` receives `NaN`. This keeps every series index-aligned with `daily_total_pnl`.
 
@@ -451,7 +462,7 @@ The book objects hold position; emitted events live in the action and execution 
 `Trade` (`backtester/book/trade.py`) groups structures. It carries `trade_id`, `tags: list[str] | None`, `active_structures`, `structure_history`, `entry_date: str | None` and `exit_date: str | None`.
 
 - `add_structure(structure, date)` sets `entry_date` once if it is `None`, appends the structure to both `active_structures` and `structure_history`, and calls `structure.open(date)`. `structure_history` keeps every structure ever added and never removes one; entries are the live mutable objects, shared with `active_structures` while active.
-- `apply_deltas(structure, date, leg_deltas)` delegates to `structure.apply_deltas`. When `structure.is_flat` it removes the structure from `active_structures` (it stays in `structure_history`), and when no active structures remain it sets `exit_date` to `date`. After each group's actions, the commit step drops trades with no active structures from `active_trades` and clears a same-day `exit_date` on a trade that still has active structures.
+- `apply_deltas(structure, date, leg_deltas)` delegates to `structure.apply_deltas`. When `structure.is_flat` it removes the structure from `active_structures` (it stays in `structure_history`), and when no active structures remain it sets `exit_date` to `date`; the commit step performs the trade-level cleanup (see [Commit](#commit)).
 - `tags` are copied from `TradeSpec` at creation, carried into `TradeSnapshot.tags`, and emitted by the trade summary report as `tags`; they do not affect the loop, pricing or cost. Trade-level tags do not identify individual structures; structure-level tags do ([D-021](DECISIONS.md#d-021-human-facing-output-is-a-valid-reason-for-a-field)).
 - `Trade` stores no P&L or risk aggregates; those live on the legs (`LegState.daily_total_pnl`, `LegState.risk_measures`).
 
@@ -482,15 +493,14 @@ One place, the execution backend, decides the outcome of each order group: it fi
 
 The pipeline runs inside step 2 of the loop day ([One loop day](#one-loop-day)); the sections below describe its types and stages.
 
-**Layer table:**
+**Stage table:**
 
-| Layer | Input | Output |
+| Stage | Input | Output |
 |---|---|---|
 | signal, synthesis rules | market/portfolio state | `ActionGroup` |
 | order conversion | `ActionGroup` | one `OrderGroup` per `ActionGroup` (`ActionGroup` to orders is one-to-many; see [OrderConversion](#orderconversion)) |
 | execution | `OrderGroup` | fills |
 | book application | fills | trade / structure / leg updates |
-| cost | events | cost events |
 
 ### Actions
 
@@ -551,13 +561,13 @@ The action is a positive magnitude `q` on the anchor leg. On a modification, the
 
 **Granularity.** An action addresses one scope: a `NEW` creates a trade (`TradeSpec`), adds a structure to an existing trade (`StructureSpec` with `trade_id`), or adds size to an existing structure (`trade_id` and `structure_id` with `size`). An `UNWIND` names a structure, a trade, or nothing (the whole book); without a `size` it closes every addressed structure wholly.
 
-**Fractional policy (interim).** An action keeps exact fractional values. Conversion carries them into `OrderLeg.quantity` unchanged: equity uses adjusted data and fractional shares are fine, so nothing rounds. Lot rounding is deferred; no lot-sizing config exists. `Action.size`, when present, must be positive at construction; the bound `size < |anchor|` on a partial unwind is checked at conversion (`_unwind_orders`); a full close is an `UNWIND` with no `size`. A zero `LegSpec.size` is accepted at construction and refused at conversion (`_new_order_leg`).
+**Fractional policy (interim).** An action keeps exact fractional values. Conversion carries them into `OrderLeg.quantity` unchanged: equity uses adjusted data and fractional shares are fine, so nothing rounds. Lot rounding is deferred; no lot-sizing config exists. There is no shared lot-rounding or multiplier helper, and keeping sizing in the signal avoids target-vs-actual reconciliation mismatches that converter-side rounding would create. `Action.size`, when present, must be positive at construction; the bound `size < |anchor|` on a partial unwind is checked at conversion (`_unwind_orders`); a full close is an `UNWIND` with no `size`. A zero `LegSpec.size` is accepted at construction and refused at conversion (`_new_order_leg`).
 
-`AggregationContext` is the frozen dataclass holding what synthesis and conversion may read for one loop day: `date`, `action_group_log`, `execution_log`, `position_book`, `calendar` and `config`. `execution_log` and `calendar` have no production reader today and are kept for future rules; `config` is read by conversion. The context is frozen so a rule cannot reassign its fields; `action_group_log` is shared and mutable (see [ActionGroupLog](#actiongrouplog)).
+`AggregationContext` is the frozen dataclass holding what synthesis and conversion may read for one loop day: `date`, `action_group_log`, `execution_log`, `position_book`, `calendar` and `config`. `execution_log` and `calendar` have no production reader and are kept for future rules; `config` is read by conversion. The context is frozen so a rule cannot reassign its fields; `action_group_log` is shared and mutable (see [ActionGroupLog](#actiongrouplog)).
 
 ### ActionGroupLog
 
-One run carries one signal, so the log records no strategy identifier and offers no per-strategy view ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)). The signal receives the live log object: it can read the run's history and could also call `append` or `append_many` itself, because no read-only wrapper exists. The engine is the intended writer; that is a convention, while append-only (no edit or remove) is enforced by the API.
+One run carries one signal, so the log keys nothing by strategy ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)). The signal receives the live log object: it can read the run's history and could also call `append` or `append_many` itself, because no read-only wrapper exists. The engine is the intended writer; that is a convention, while append-only (no edit or remove) is enforced by the API.
 
 The log owns the identifiers and the date:
 
@@ -570,7 +580,13 @@ The log owns the identifiers and the date:
 
 `ActionGroupRecord` wraps one emitted `ActionGroup` and carries the group's execution facts, `outcome` and `per_action_fill_status`. The record embeds the group, so the group's id is read as `record.action_group.action_group_id`; the record carries no id of its own. `action_ids` derives the actions' ids in emission order; no parallel list is stored.
 
-A `FILLED` record keys every `action_id` in `per_action_fill_status`; each value maps `trade_id` to a `{structure_id: fills}` dict, where `fills` is the `LegFill` tuple committed for that structure. The `structure_id` level exists because a whole-book `UNWIND` can close every structure of every trade. A blocked group carries `{}`. `finalize(outcome, per_action_fill_status)` raises `TypeError` when `outcome` is not an `ExecutionOutcome` or the map is not a dict; on a `FILLED` record it raises `ValueError` when the map's keys are not exactly the record's `action_ids` and `TypeError` when a value is not a dict; on a `BLOCKED` record it raises `ValueError` when the map is non-empty. It sets the private `_finalized` flag only after these checks pass, so a failed call raises and leaves the record unfinalized, and a later valid call can still succeed. A call on an already finalized record raises `RuntimeError`.
+A `FILLED` record keys every `action_id` in `per_action_fill_status`; each value maps `trade_id` to a `{structure_id: fills}` dict, where `fills` is the `LegFill` tuple committed for that structure. The `structure_id` level exists because a whole-book `UNWIND` can close every structure of every trade. A blocked group carries `{}`.
+
+- `finalize(outcome, per_action_fill_status)` raises `TypeError` when `outcome` is not an `ExecutionOutcome` or the map is not a dict.
+- On a `FILLED` record it raises `ValueError` when the map's keys are not exactly the record's `action_ids` and `TypeError` when a value is not a dict.
+- On a `BLOCKED` record it raises `ValueError` when the map is non-empty.
+- It sets the private `_finalized` flag only after these checks pass, so a failed call raises and leaves the record unfinalized, and a later valid call can still succeed.
+- A call on an already finalized record raises `RuntimeError`.
 
 ### Synthesis
 
@@ -588,11 +604,11 @@ Rules run in the order the signal lists them in `synthesis_rules`; that order is
 
 `Synthesis` holds only the signal's rule tuple, and the engine builds it once per run. `Synthesis.run` keeps a local working tuple for the day and passes it from one rule to the next.
 
-As of right now, no synthesis rules are built yet.
+No synthesis rules are built.
 
 ### Orders
 
-`orders.py` defines the market instruction the execution backend receives. `OrderSide` is `BUY` or `SELL`. `OrderOutcome` is `FILLED` or `BLOCKED`, the outcome of one order's probe at execution.
+`backtester/pipeline/orders.py` defines the market instruction the execution backend receives. `OrderSide` is `BUY` or `SELL`. `OrderOutcome` is `FILLED` or `BLOCKED`, the outcome of one order's probe at execution.
 
 `OrderLeg` is one leg: `side` (an `OrderSide`), `quantity` (a positive magnitude) and the resolved `contract`. Direction is carried by `OrderSide`, not by the sign of `quantity`; this is the opposite convention to `LegSpec`, whose `size` is signed by `Side`. `Order` is `order_id` plus a non-empty tuple of legs.
 
@@ -620,23 +636,21 @@ Conversion (`backtester/pipeline/order_conversion.py`) turns a day's action grou
 
 A group carrying an unstamped action is refused with `ValueError` before any order is built or any ownership link is written, so a refused group leaves the builder untouched.
 
-For each `NEW` leg, conversion resolves its `ContractSpec` into a possibly-partial `Contract` through `pricer.resolve_instrument(leg, trade_date=T)`. A modification leg (a partial add or unwind) copies `LegSnapshot.contract` instead. The date passed is the loop day `T`, with no T-1 fallback; it is a calendar anchor for tenor arithmetic, not a licence to read T-live market data (see [Important conventions](#important-conventions)). The `LegInput` handed to the pricer is built from the `ContractSpec` alone, with identity stamped from the reference row and the spec's `params` carried in order (see [Contract](#contract) and [BasePricer](#basepricer)). An unconfigured `(asset_class, instrument)` makes `require_asset_class_config` raise `ValueError`, and a `None` from `resolve_instrument` also raises `ValueError` at conversion; execution blocks only when `price()` returns `None`.
+For each `NEW` leg, conversion resolves its `ContractSpec` into a possibly-partial `Contract` through `pricer.resolve_instrument(leg, trade_date=T)`. A modification leg (a partial add or unwind) copies `LegSnapshot.contract` instead. An unconfigured `(asset_class, instrument)` makes `require_asset_class_config` raise `ValueError`, and a `None` from `resolve_instrument` also raises `ValueError` at conversion; execution blocks only when `price()` returns `None`.
 
 Conversion resolves each addressed structure and trade against the T-1 `PositionBook` and reads the anchor leg's signed size from the snapshot. A missing structure or trade, a structure that belongs to another trade, or a whole-book unwind of an empty book raises `ValueError`. A modification on a zero-size anchor or a zero-size leg, or a full close (an `UNWIND` without a size) of a zero-size leg, also raises `ValueError`. A structure-scoped modification carries a positive magnitude `q` on the anchor leg: every leg's magnitude scales by `|leg.size| x q / |anchor|`, and its direction is the action crossed with that leg's own sign, so an unwind buys on a short and sells on a long.
 
 Every structure an `Action` creates or addresses gets its own `Order`: a structure-scoped modification or a single-structure extension produces one `Order`; a `TradeSpec` with several structures produces one `Order` per structure; and a whole-trade or whole-book `UNWIND` produces one full-close `Order` for each structure it addresses.
 
-`OrderLeg` carries `(side, quantity, contract)` and `Order` carries `(order_id, legs)`; neither stores ownership links or a book target — those are recorded on `OrderMapping` (see [OrderMapping](#ordermapping)). For each `StructureSpec` in a `NEW` action, conversion assigns a new `structure_id`, and all legs of the resulting `Order` must share `underlying`, `asset_class`, `instrument` and `currency` (`multiplier` is not compared); if they differ on those four fields, conversion raises `ValueError`. The `StrategyStructure` object itself is built later at commit from the filled `Order`, using that `structure_id`.
+Neither `OrderLeg` nor `Order` stores ownership links or a book target — those are recorded on `OrderMapping` (see [OrderMapping](#ordermapping)). For each `StructureSpec` in a `NEW` action, conversion assigns a new `structure_id`, and all legs of the resulting `Order` must share `underlying`, `asset_class`, `instrument` and `currency` (`multiplier` is not compared); if they differ on those four fields, conversion raises `ValueError`. The `StrategyStructure` object itself is built later at commit from the filled `Order`, using that `structure_id`.
 
 ### Execution
 
-`ExecutionBackend` is the execution boundary: the one place that decides whether a group executes. Its method is `execute_group(order_group, ctx) -> ExecutionGroupRecord`. The backend receives an `ExecutionContext` with the loop day and the asset-class configs, and never mutates engine state. The engine appends the returned record to the [ExecutionLog](#executionlog) and commits the group's fills to the book only when the group's outcome is `FILLED`.
+`ExecutionBackend` (`backtester/pipeline/execution.py`) is the execution boundary: the one place that decides whether a group executes. Its method is `execute_group(order_group, ctx) -> ExecutionGroupRecord`. The backend receives an `ExecutionContext` with the loop day and the asset-class configs, and never mutates engine state. The engine appends the returned record to the [ExecutionLog](#executionlog) and commits the group's fills to the book only when the group's outcome is `FILLED`.
 
 `SimulatedExecution` is the only implementation. It fills at the loop-day close and is where data availability is decided. Each order is probed first: the probe completes every leg's contract (`pricer.complete_contract(contract, T)`), prices it at `T`, and builds a `LegFill` carrying the completed `Contract`, the signed size and the price; a `None` price fails that order's probe. If any order's probe fails, the group's outcome is `BLOCKED`, the record carries no fills, and `blocked_code` is `"DATA_MISSING"`. If every probe passes, the group's outcome is `FILLED` and every order fills at the loop-day close.
 
 `ExecutionGroupRecord.outcome` is an `ExecutionOutcome` (`FILLED` or `BLOCKED`), the group-level result. `probe_status`, keyed by `order_id`, maps each order to an `OrderOutcome` (`FILLED` or `BLOCKED`), what that order's own probe decided.
-
-Commit builds each new `LegState` from its fill, with no re-resolve and no fresh `price()` call (see [LegState](#legstate) for construction details).
 
 The all-or-nothing rule may not be enforceable in live execution: if orders of a group reach a live broker and some fill while others block, a trader has to unwind the filled position manually. The framework does not model that unwind, so cost would be underestimated by one unwind in that case; such cases are expected to be rare. This is a forward consequence of [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam) for a live adapter that is not built.
 
@@ -650,427 +664,240 @@ The record is complete at construction. Its constructor shallow-copies the `prob
 
 ### InstrumentLookup
 
-`require_asset_class_config` resolves `(asset_class, instrument)` against `asset_class_configs` and raises `ValueError` naming both halves when the pair has no entry. Four call sites share it: the execution probe, conversion's new-leg resolution, the P&L step and the risk step.
+`require_asset_class_config` (`backtester/pipeline/instrument_lookup.py`) resolves `(asset_class, instrument)` against `asset_class_configs` and raises `ValueError` naming both halves when the pair has no entry. Four call sites share it: the execution probe, conversion's new-leg resolution, the P&L step and the risk step.
 
 ## Signals
 
-The alpha interface: what a signal sees, what it emits, and nothing else.
-
-One signal per run and identity is the instance (D-012); see [BaseSignal](#basesignal). The signal is stateless and gated on the instrument's tradable calendar.
+A strategy is a `BaseSignal` subclass: each loop day it reads the T-1 `DataView`, the `ActionGroupLog` and the T-1 `PositionBook`, and returns `ActionGroup`s. A run carries one signal, and the signal object itself is its identity ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)).
 
 <a id="signal-abstract-and-example"></a>
 
 ### BaseSignal
 
-A signal **emits action groups**, not orders: the mechanical translation from an
-`ActionGroup` to an `OrderGroup` of `Order` objects is synthesis's job (see [Synthesis](#synthesis)).
+`BaseSignal` (`backtester/signals/base_signal.py`) is the abstract class a strategy subclasses. It emits `ActionGroup` objects and never `Order` objects; the framework fixes no sizing rule, and the signal supplies each leg's `LegSpec.size` (see [Actions](#actions)). It holds no market-data feed of its own: every market read goes through the T-1 `DataView` it receives (see [DataView](#dataview)).
 
-The object a signal emits is an `ActionGroup`; the pipeline stage that turns it
-into orders is **action group synthesis**, recorded in the `ActionGroupLog`.
-
-- **`BaseSignal`** is an abstract class with one method:
-  `generate_action_groups(data_view: DataView, action_group_log: ActionGroupLog, position_book: PositionBook) -> list[ActionGroup]`.
-  It carries no `strategy_id`: a run has one signal, so identity is the
-  instance itself.  Strategy tagging is re-added at the ingestion boundary
-  (`StrategyRun(strategy_id, result)`), where it has a real consumer.
-  The one-signal rule is D-012
-  (see DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance).
-  It returns :class:`ActionGroup` objects (one per action scope).  There is no
-  `requires_portfolio_state` / `requires_trade_history` flag and no
-  `generate_signals()`: the loop always builds the T-1 position book and never
-  a trade history, so the flags that used to gate the snapshot are gone.
-
-- **`BaseSignal.is_tradable(date, tickers) -> bool`.**  True iff every ticker's
-  tradable calendar is open on `date`.  It reads the provider, which resolves
-  each ticker's tradable calendar from **reference data** via
-  `CalendarProvider.is_instrument_tradable` (see [CalendarProvider](#calendarprovider)).  A ticker with no instrument
-  reference row is **fail-closed** (a configured provider raises
-  `FileNotFoundError`); a signal constructed with no provider is
-  **calendar-blind** and returns `True` for every date.  Signals call it before
-  emitting, so the engine needs no check stage and a closed day is silent.
-
-- **The signal is stateless** and calendar-unaware: it derives "am I in this
-  position?" from the `PositionBook`, not from serialized state, so a
-  continuation run is reproducible.
-
-- **Sizing (fractional, T-1).**  Notional → shares happens in the signal, at the
-  T-1 reference observation (the last real observation at or before the cutoff,
-  no staleness bound), with no rounding.  Lot rounding and multiplier math have
-  no shared helper; keeping the calculation in the signal layer avoids
-  introducing target-vs-actual
-  reconciliation mismatches that would occur if conversion rounded lots.  The
-  observation date is persisted on the structure (`StructureSpec.reference_price_date`),
-  so a later reviewer can see exactly which day's price sized each trade.
-
-- **Separation of alpha and execution.**  The alpha signal emits
-  `ActionGroup`s.  A synthesis stage (see [Synthesis](#synthesis)) runs the rules the signal declares,
-  then conversion turns each record into an `OrderGroup` of `Order` objects,
-  which pass straight to the execution seam (see [Execution](#execution)).
-  There is no strategy-layer check stage and no rejection path.  The signal
-  never builds an order.
+- **Interface.** `BaseSignal` is an ABC with exactly one abstract method, `generate_action_groups(data_view: DataView, action_group_log: ActionGroupLog, position_book: PositionBook) -> list[ActionGroup]`; its constructor is `BaseSignal(*, calendar_provider: CalendarProvider | None = None)`, keyword-only and optional.
+- **Tradability.** `BaseSignal.is_tradable(date: str, class_tickers: list[ClassTicker]) -> bool` is concrete: it returns `True` iff every listed `ClassTicker`'s tradable calendar is open on `date`. It resolves each product's `tradable_calendar` from reference data through `CalendarProvider.is_instrument_tradable(class_ticker, date)`; a class ticker with no instrument reference row raises `FileNotFoundError`, and a signal constructed with no provider is calendar-blind and returns `True` for every date (see [CalendarProvider](#calendarprovider)). Signals call it before emitting, and a closed day is silent.
+- **Synthesis rules.** `BaseSignal.synthesis_rules: tuple[SynthesisRule, ...] = ()` is a class attribute declared on the signal; the engine reads `signal.synthesis_rules` directly and constructs `Synthesis` once per run (see [Synthesis](#synthesis)).
+- **Stateless.** The signal holds no position state between days; it derives "am I in this position?" from the T-1 `PositionBook` it receives.
+- **Separation.** Synthesis runs the rules the signal declares and can only append more action groups (see [Synthesis](#synthesis)); order conversion turns each record into one `OrderGroup` of `Order` objects that passes to the execution seam (see [OrderConversion](#orderconversion) and [Execution](#execution)). The strategy layer has no check stage, disposition taxonomy or rejection path ([D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer)); the signal never builds an order.
 
 ## Engine
 
-Configuration, the daily loop and its four steps, and the result.
-
-The loop runs P&L (backward) -> signal (now) -> risk (forward); see [One loop day](#one-loop-day). Cost is not computed at commit; see [Commit](#commit).
+The Engine layer runs a backtest from one `BacktestConfig` and returns a `BacktestResult`. Its loop day has four steps in order: mark the book and write P&L for T-1 to T, run the action-group pipeline for T, measure risk at T on the post-commit book, then move to the next day; see [One loop day](#one-loop-day) for why the order is fixed.
 
 ### Config
 
-- The backtester is initialised with a single configuration object (`BacktestConfig`) that bundles all settings:
-  - `signal` – the `BaseSignal` instance that generates action groups.
-  - `start_date`, `end_date` – the simulation period.
-  - `calendar_provider` (required, no default) and `simulation_calendar_codes` – the union simulation calendar (see [CalendarProvider](#calendarprovider)).
-  - `data_feed` – the feed the daily T-1 `DataView` draws from and the source of the instrument reference row the order-side conversion reads (`get_instrument_metadata`, `get_series_calendar`; see [CalendarProvider](#calendarprovider) and [DataFeed](#datafeed)).
-  - `execution_backend` (default `None` → `SimulatedExecution`) – the backtest/live parity boundary (`backtester/pipeline/execution.py`).  There is no converter object on the config: the pipeline is built from the signal's `synthesis_rules` on every run.
-  - `asset_class_configs` – a dictionary mapping each **`(asset_class, instrument)`** tuple to an `AssetClassConfig` dataclass.  The key is built from the resolved `Contract`'s identity fields, which reference data stamped at conversion; a config entry is selected by both the broad class (`equity`, `fx`, `rates`) and the specific instrument (`spot`, `future`, `option`, ...).  
-    An `AssetClassConfig` contains:
-    - `pricer` – the `BasePricer` instance responsible for pricing all instruments of this asset class.
-    - `risk_measures` – a list of PnL decomposition/risk measures to compute for all instruments of this type (e.g., `['mtm','carry']` for FX forwards, `['delta','gamma','vega']` for options). An empty list means no decomposition.
-    - `pnl_calculator` – an **optional** instance of `AssetPnlCalculator`; the decomposition path is not built.  `risk_measures` alone is enough to store risk data: the daily risk step writes `pricer.risk_measures(...)` into `LegState.risk_measures`, and the snapshot carries the latest value whether or not a calculator exists.  Only P&L decomposition needs a `pnl_calculator`, and that path is not built; if `None` or absent, no decomposition is performed.
-    - `record_pricing_inputs` – an optional boolean (default `False`). If `True`, the pricer is instructed to return the raw pricing inputs (e.g., implied vol, forward price) that were used on each date. These are stored on `LegState.pricing_inputs`.
+`BacktestConfig` (`backtester/engine/config.py`) is the single configuration object a `Backtester` is initialised with; it bundles the run's signal, dates, calendar, feed, execution backend and per-asset-class configuration.
 
-    `pnl_calculator` must be `None` until the P&L-decomposition path exists. `Backtester` raises `NotImplementedError` if any `AssetClassConfig` sets it non-`None`; the field is kept so the forward shape stays stable.
+- `signal` - the `BaseSignal` instance that generates action groups.
+- `start_date`, `end_date` - the simulation period.
+- `asset_class_configs` - a dictionary mapping each `(asset_class, instrument)` pair to an `AssetClassConfig`. The pair comes from the contract's two identity fields: the broad class (`equity`, `fx`, `rates`) and the specific instrument (`spot`, `future`, `option`, ...). A pair with no entry raises `ValueError` when looked up (see [InstrumentLookup](#instrumentlookup)).
+- `calendar_provider` - the `CalendarProvider` that supplies the simulation calendar for `run()` to iterate. The field has no default, so omitting it fails at construction instead of silently falling back to a holiday-free calendar (see [CalendarProvider](#calendarprovider)).
+- `simulation_calendar_codes` - the calendar codes passed to `CalendarProvider.trading_days`; the default `None` means business days only.
+- `data_feed` - the `DataFeed` the daily T-1 `DataView` draws from and the source of the instrument reference row conversion reads through `get_instrument_metadata`. It defaults to `None`, which only lets a run proceed while nothing reads market data or creates a `NEW` leg: a `DataView` read then raises `RuntimeError` and converting a `NEW` leg raises `ValueError` (see [DataFeed](#datafeed), [DataView](#dataview) and [OrderConversion](#orderconversion)).
+- `execution_backend` - the `ExecutionBackend` that decides each order group's outcome. `run()` resolves it once (`None` selects the default `SimulatedExecution`) and dispatches every group to its `execute_group(order_group, ctx)`; the engine appends the returned record and commits only when the outcome is `FILLED`. `SimulatedExecution` is the only implementation built: it fills at the loop-day close and blocks a group as `DATA_MISSING` when a leg has no price (see [Execution](#execution)).
+
+Conversion has no configuration of its own: it is the module-level function `build_order_groups(records, ctx, mapping_builder)`, called on each loop day (see [OrderConversion](#orderconversion)).
+
+Each `AssetClassConfig` configures one `(asset_class, instrument)` pair.
+
+- `pricer` - the `BasePricer` instance responsible for pricing and measuring all instruments of that asset class.
+- `risk_measures` - a list of additive risk exposure names to compute, default empty, such as `'delta'`, `'gamma'` and `'vega'`; an empty list means the risk step does not call `pricer.risk_measures` and stores nothing for the leg that day.
+- `pnl_calculator` - a reserved hook for a per-asset-class P&L decomposition calculator; no concrete calculator is built. It defaults to `None` and must stay `None`: `Backtester` raises `NotImplementedError` when any `AssetClassConfig` sets a non-`None` value, so the seam exists but cannot be wired until an implementation is built.
+- `record_pricing_inputs` - boolean flag, default `False`; it does not change how a price is computed. When `True`, the engine calls `pricer.pricing_inputs(contract, date)` on each loop day (even when the price is missing) and at trade creation for the entry day, recording the returned per-unit raw inputs (for example implied vol, forward price or rate) on `LegState.pricing_inputs`, one keyed series per input, kept aligned by `append_day`. The recording path works for any pricer that reports inputs, but the only shipped pricer, `EquityPricer`, returns `{}`, so for equity spot nothing is stored and `LegState.pricing_inputs` stays empty. Nothing in the framework reads these values, and unlike `pnl_calculator` the flag never raises (see [BasePricer](#basepricer) and [LegState](#legstate)).
 
 ### PnL
 
-Step 1 of the loop, run first because the book the signal reads is projected from the marks this step writes.
+The P&L step `compute_daily_pnl` (`backtester/engine/pnl.py`) marks every open leg from T-1 to T and appends the day's P&L. It runs first in the loop, before the day's orders are executed, so the move is measured on the positions held at T-1's close (see [One loop day](#one-loop-day)).
 
-1. **Compute PnL (T‑1 → T):**  
-   For every leg in every active structure of every active trade:
-     - Ask the pricer for `price_today` by calling `pricer.price(contract, date=T)`.
-     - **If the price is `None`** (no observation on that calendar-valid day):
-         - Append `NaN` to the leg’s `daily_total_pnl` list.
-         - Do **not** change the leg’s `current_price` (the last valid mark is retained).
-         - Skip any risk decomposition or component‑PnL computation for this leg today.
-     - **If the price is valid:**
-         - Compute the daily gross P&L:  
-           `daily_pnl = (price_today - leg.current_price) * multiplier * leg.current_size`.
-         - Append `daily_pnl` to the leg’s `daily_total_pnl` list.
-         - Update `leg.current_price = price_today`.
-         - **PnL decomposition is not built.**  No `AssetPnlCalculator` exists and `LegState` carries no component-P&L series; `Backtester.__init__` raises `NotImplementedError` when any `AssetClassConfig` sets `pnl_calculator`, which is what makes the absence loud at construction instead of silent in the output.  The risk measures the block below consumes *are* collected today — by the risk step (see [Risk](#risk)), from `risk_measures` alone.  What follows is the intended shape, not current behaviour:
-         - **If decomposition is configured** (as designed: the asset class’s `AssetClassConfig` includes both `risk_measures` and a `pnl_calculator`):
-             - Call `pricer.risk_measures(leg_state.contract, date=T, risk_measures)` to get today’s per‑unit risk measures.
-             - From the leg’s `risk_measures` time series, retrieve the most recent **non‑NaN** entry for each required measure (this gives the T‑1 values).
-             - Pass the T‑1 and T data to the calculator:  
-               `component_pnls = pnl_calculator.compute_component_pnl(leg_state, prev_risk_measures, current_pricing_inputs, risk_measures)`.
-             - Append each returned value to the corresponding component‑PnL list on the `LegState` (e.g., `leg_state.delta_pnl.append(...)`).
-         - **If `record_pricing_inputs` is enabled** (unconditional block after the
-           price‑available/missing branch): call `pricer.pricing_inputs(contract, date=T)`
-           every day.  Append each returned key’s value to the leg’s `pricing_inputs`
-           time series; for any already‑known key absent from today’s snapshot, append
-           `NaN` to keep all lists aligned.  If a key appears for the first time
-           mid‑backtest, backfill `NaN` for all prior days before appending today’s
-           value.
-         - **Opening‑day alignment:** At trade creation, the backtester records a 0.0 P&L on the entry date and (when `record_pricing_inputs` is enabled) the entry‑day pricing inputs, so all per‑leg time series are aligned from day 1.
+The step visits each leg in each active structure of each active trade and calls `pricer.price(contract, date=T)`.
+
+- A returned price appends `(price_today - current_price) * contract.multiplier * current_size` to `LegState.daily_total_pnl` and updates `current_price` to that price.
+- A `None` price appends `NaN` and leaves `current_price` unchanged (see [LegState](#legstate) and [D-003](DECISIONS.md#d-003-a-missing-price-appends-nan-and-holds-the-mark)).
+
+When commit creates a trade, it appends `0.0` to each new leg's `daily_total_pnl` and, when `record_pricing_inputs` is enabled, records the entry-day pricing inputs on the leg; `EquityPricer` reports none, so for equity spot this leaves `LegState.pricing_inputs` empty (see [Commit](#commit)). P&L decomposition is not built (see [Scope](#scope)).
 
 ### Risk
 
-3. **Compute risk at T (forward‑looking):**  
-   After all trades have been updated, for each remaining structure in `active_trades`, call `pricer.risk_measures(...)` for each leg to obtain current Greeks and other risk metrics (skip if the pricer returns `None`). Store these values on the `LegState`, scaled by the contract's multiplier and the leg's `current_size`, so each series is position-level and a structure-level sum is a position-level sum. They are stored so tomorrow's snapshot can read them; the PnL-decomposition
-   path that would also consume them is not built, and no delta-hedging logic
-   exists.
+`compute_risk_measures` (`backtester/engine/risk.py`) runs after commit on the post-commit book, so each leg's `current_size` is its end-of-day size and positions opened or changed that day are included.
 
-   The step runs after commit, so `current_size` is the end-of-day position; a structure flattened today is padded with `0.0` by `_commit_apply`, the second writer of the series.
+- It visits each leg in each active structure of each active trade and resolves the leg's config with `require_asset_class_config`, which raises `ValueError` for an unconfigured `(asset_class, instrument)` pair (see [InstrumentLookup](#instrumentlookup)).
+- When `risk_measures` is non-empty, it calls `pricer.risk_measures(contract, date, risk_measures)`, scales each returned value by `contract.multiplier * current_size` (position-level, local currency) and appends it through `append_day`.
+- A `None` return does not skip the leg: `append_day` appends `NaN` to each already-existing measure series and creates no new keys (see [LegState](#legstate)).
+- A returned dict that omits a requested measure raises `ValueError` (see [BasePricer](#basepricer)).
+- A structure flattened today is padded with `0.0` in each existing risk series by commit's `_commit_apply` before this step runs (see [Commit](#commit) and [LegState](#legstate)).
 
-   *Implementation note:* This risk computation uses the **post‑trade** portfolio — after all `NEW` and `UNWIND` orders for day T have been executed. Positions opened or modified today are included, ensuring that the stored greeks accurately represent the portfolio’s risk at the close of day T. This is essential for correct PnL decomposition on day T+1 and for any future delta‑hedging logic.
+Risk measures are stored on each leg and carried into the position-book snapshot; no risk-based strategy logic is built (see [Scope](#scope)).
 
 ### Commit
 
-The book applies what was executed, never a spec: commit reads the action record's fills and the mapping, and settles exits at the end of the group.
+`commit_order_group` (`backtester/engine/commit.py`) applies a fully filled order group to the live book. It reads each order's fills from the action record's `per_action_fill_status` and resolves the owning action, trade and structure through the run's `OrderMappingBuilder` (the builder frozen into `OrderMapping` at run end). It then applies the group's actions one at a time in emission order; a group may mix action kinds. Each fill contributes one leg's `(signed_size, price)`, where `signed_size` is the executed delta the book applies — no quantity is recomputed from the action's `spec` (see [OrderMapping](#ordermapping) and [ActionGroupLog](#actiongrouplog)).
 
-**Empty-trade removal and `exit_date` settle at the end of the commit.**  After
-every action in a group is applied, `_settle_exits(date)` clears a stale
-`exit_date` on any trade that is non-empty again (a trade emptied by an UNWIND
-and re-populated by a later action in the same group is alive), then prunes
-trades with no active structures.  A trade legitimately exited in the commit
-has no active structures and keeps its `exit_date`.  Consequence: an
-empty-but-unremoved trade is **same-day re-openable**, and that path is now
-implemented.
+- **New trade (`NEW` with a `TradeSpec`):** creates one `StrategyStructure` per order from the order's fills, adds them to a new `Trade` whose `trade_id` and structure ids come from the mapping, and appends the trade to both `active_trades` and `trade_history`; the trade's `entry_date` and each structure's `entry_date` are the loop day.
+- **Structure added to an existing trade (`NEW` with a `StructureSpec`):** creates one `StrategyStructure` per order from its fills and adds it to the mapped existing trade through `trade.add_structure(...)`; its `entry_date` is the loop day.
+- **Partial add to an existing structure:** applies each fill's signed delta through `trade.apply_deltas(...)`; a leg that grows has its `entry_price` reweighted at the executed price, and `current_price` is untouched (see [StrategyStructure](#strategystructure)).
+- **Unwind (`UNWIND`):** structure-scoped, whole-trade and whole-book unwinds share one commit loop: each addressed structure receives one order, applied by that order's own fills. A full close (no `size`) gives every leg a signed delta equal to the negation of its current size; a partial unwind applies the proportional per-leg orders conversion computes from the action's `size` on the anchor leg (see [OrderConversion](#orderconversion)). A structure left flat is removed from `trade.active_structures`, and when it was the last active structure the trade's `exit_date` is set to the loop day (see [Trade](#trade)).
 
-- **Book commit reads the action-log record.**  After `execute_group`,
-  `execution_log.append(execution_record)` and
-  `action_record.finalize(outcome, per_action_fill_status)`, the execution
-  record is not consulted again: commit reads the action record's **fills
-  only**.  Sizes are each fill's `signed_size`, one per leg, and
-  trade/structure come from the mapping.  There is no spec quantity, no
-  summed fill and no fraction — the book applies what was executed.
+Trade-level tags come from `TradeSpec.tags` and are applied only when a new trade is created; they stay unchanged for an existing trade. Structure-level tags come from the `StructureSpec` or the matching structure inside a `TradeSpec` and are applied when each structure is created, including a structure added to an existing trade (see [Trade](#trade) and [StrategyStructure](#strategystructure)).
 
-- **`NEW` orders (Action = `'NEW'`):**  
-  - **New trade (`trade_id` is `None`, spec is a `TradeSpec`):** create a `StrategyStructure` per created order from its fills, add them to a new `Trade` whose id came from the mapping, and append the trade to `active_trades` and `trade_history`; `entry_date` is the loop day.  Trade tags come from `TradeSpec.tags`.
-  - **Add structures to an existing trade (spec is a `StructureSpec`):** create one `StrategyStructure` from the order's fills and call `trade.add_structure(...)` on the mapped trade.
-  - **Partial-add to a structure (`structure_id` set, no spec):** the order's fills are applied through `trade.apply_deltas(...)`, one signed delta per leg; each growing leg re-weights its own entry price.
+- After every action in the group has been applied, `_settle_exits(date)` clears a same-commit `exit_date` from any trade that has active structures again, then removes trades with no active structures from `active_trades` (they remain in `trade_history`).
+- A trade emptied and re-populated within one group therefore ends the day open with `exit_date is None`; a trade genuinely closed by the commit leaves the live book keeping its `exit_date`.
+- Across two same-day groups the first group has already removed an emptied trade, so reopening it in the second group raises `ValueError` — in `_commit_extend` for a new structure, or in `_commit_apply` for a partial add or unwind.
 
-- **`UNWIND` orders (Action = `'UNWIND'`):**  
-  Each order is resolved through `OrderMapping` to its own trade/structure, so structure-scoped, whole-trade, and whole-book forms share one loop:
-  - **Structure-scoped:** one order; each fill contributes a `(signed size, price)` pair and `trade.apply_deltas(...)` applies the pairs, so the structure re-weights its own entry price and nothing is written to the mark.  A structure left flat is removed and, when it was the last, sets the trade's `exit_date`.
-  - **Whole-trade / whole-book:** one full-close order per addressed structure, each leg's delta exactly `-size_i`; each order is applied by its own fills.
-   - There is no fraction: a full close is exact by construction, and a partial is whatever its fills say, per leg.
-   - **Same-day settle:** after all actions in a group commit,
-     `_settle_exits(date)` clears a same-commit stale `exit_date` on any
-     trade that is non-empty again, then prunes emptied trades.  A trade
-     emptied and re-populated within one group stays open with
-     `exit_date is None`; a genuinely closed trade keeps its `exit_date`.
-     Across two same-day groups the first group prunes the emptied trade
-     before the second runs, so a cross-group re-open fails loudly at
-     `_commit_extend` — two groups are two atomic decisions.
+Commit computes no cost and writes no cost event: the framework never calls `pricer.compute_cost_exposure`, and cost is derived after the run from the execution log (see [CostModel](#costmodel) and [Scope](#scope)).
 
-- **`ROLL` orders:** not an action type.
-- Tags are applied only when a new trade is created. For existing trades, tags remain unchanged.
+Commit is fail-loud, not transactional: it does not roll back, and each check sits where the fact it protects is used:
 
-- **Cost is not computed at commit.**  The commit phase writes no cost exposure and no event log; cost is derived after the run from the execution log (see [CostModel](#costmodel)).  `pricer.compute_cost_exposure` remains available to a cost calculator but is never called by the framework.
-
-Commit is **fail-loud, not
-transactional**: every check sits where the fact it protects is used —
-`_commit_apply` for the trade/structure lookup, `_assert_fills_match` for
-the fill-to-leg alignment, `StrategyStructure.apply_deltas` for the size
-arithmetic — and a mid-commit abort still has no rollback; multi-action
-groups do not change that contract.
+- The trade lookup sits in `_commit_extend`.
+- The trade and structure lookups sit in `_commit_apply`.
+- The fill-to-leg count and ticker checks sit in `_assert_fills_match` and `_build_structure_from_order`.
+- The missing-fill `KeyError` sits in `_fills_for_order`.
+- The size arithmetic sits in `StrategyStructure.apply_deltas`.
 
 ### Backtester
 
-- **Internal state:**
-  - `active_trades` – list of currently open `Trade` objects. These are the *only* positions that are marked to market each day.  
-    Each `Trade` object holds the relevant `StrategyStructure`(s) and their `LegState` legs, and accumulates P&L, risk, and event history.
-  - `trade_history` – list of **all** trades ever opened. A trade is added to `trade_history` when it is first created and **never removed**.  
-    After a trade is closed, it remains in `trade_history` in its final state; it is simply removed from `active_trades`.  
-    `trade_history` provides the immutable, complete audit trail for post‑backtest analysis.
-  - `action_group_log` – the run's append-only **action-group log** (reset at the start of each run): every emitted group plus the facts written once by `ActionGroupRecord.finalize`: `outcome` and `per_action_fill_status` (per-action, per-structure `LegFill` tuples).  The log also stamps one `action_id` onto each action, so the id chain is `action_group_id → action.action_id`, paired to `order_group_id` on `OrderMapping`.
-  - `execution_log` – the run's append-only **execution-group log** (reset each run): one record per order group, **embedding** the `OrderGroup` it is about and carrying `date`, `outcome`, per-order `fills` and `probe_status`.  The record is complete at construction, so `append` stores the object it was handed (`append(record) is record`) and the mappings inside are shared, not copied.  Data-availability blocks live here (`blocked_code`).
-  - `order_mapping` – the frozen conversion sidecar (frozen from a private builder at the end of `run()`), placed on `BacktestResult`.
+`Backtester` (`backtester/engine/backtester.py`) owns a run: it holds the configuration and live state, executes the daily loop and returns a `BacktestResult`. There is no predefined instrument universe; instruments arrive with the orders (see [Overview](#overview)).
 
-- **No pre‑defined instrument universe.** The backtester does not hold a list of instruments ahead of time.  
-  Instruments are created dynamically from the orders a signal's **`ActionGroup`s** become: the signal emits action groups, synthesis (see [Synthesis](#synthesis)) converts them into `Order` objects, and each `Order` specifies the `Contract` (ticker, asset class, multiplier, etc.) that the backtester uses to open a new `Trade`.  
+The run's state is exposed through read-only properties that return the live objects, with private fields mirroring each property alongside `_config` and `_order_mapping_builder`.
 
-- **Daily loop order:**  
-  For each trading day T (as determined by the `CalendarProvider`'s union simulation calendar — `BacktestConfig.calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)`):
+- `active_trades` - the list of currently open `Trade` objects, the only positions marked to market each day; each `Trade` holds its active structures and `LegState` legs.
+- `trade_history` - the list of every trade ever opened; a closed trade remains in its final state here and is removed from `active_trades`.
+- `trading_days` - the calendar the most recent run simulated.
+- `action_group_log` - the run's append-only action-group log of every emitted group (see [ActionGroupLog](#actiongrouplog) and [OrderMapping](#ordermapping)).
+- `execution_log` - the run's append-only execution-group log of each group's terminal outcome (see [ExecutionLog](#executionlog)).
+- `order_mapping` - the frozen conversion sidecar, frozen from `_order_mapping_builder` at the end of `run()` and placed on `BacktestResult`; it is `None` before a run ends.
 
-1. **Compute PnL** - see [PnL](#pnl).
+`run()` resets the logs, mapping builder and book state unconditionally. It computes the trading days through `calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)`; an empty calendar returns an empty `BacktestResult` with `last_processed_date=""`, frozen empty logs and an empty `OrderMapping`. Otherwise it builds `Synthesis` once from `signal.synthesis_rules` (see [Synthesis](#synthesis)), selects the execution backend, starts from an empty `PositionBook` and iterates the trading days.
 
-2. **Request and execute today’s orders (the action-group pipeline):**  
-    There is no `signal.generate_signals()` call. Each day the loop:
-    1. builds the T-1 `DataView`, the `PositionBook` and the `AggregationContext`;
-    2. calls `signal.generate_action_groups(data_view, action_group_log, position_book)` — the live log and book directly;
-    3. appends the returned groups to the **action-group log** (`action_group_id`, `emission_date` and one `action_id` per action are stamped at emission, group and actions in a single `replace`; the loop asserts the emission date is `T`);
-    4. runs the **synthesis stage** over those records (`Synthesis(signal.synthesis_rules).run(records, ctx)`; see [Synthesis](#synthesis)) — a rule may only add groups, and the stage runs even on a day the signal emitted nothing;
-    5. runs **order conversion** (see [OrderConversion](#orderconversion)), producing a `tuple[OrderGroup, ...]` — one OrderGroup per record, positionally aligned, with the count asserted immediately — each holding `Order` objects with their own `order_id`; conversion also writes ownership edges and the group pair into the run's `OrderMapping` builder;
-    6. for each record/OrderGroup pair **in order**, dispatches the group to the **execution seam** (`backtester/pipeline/execution.py`) — the execute → append → finalize → commit ordering lives in one function, `_dispatch_order_group`.
+On each trading day T the loop builds the day's `AggregationContext` and T-1 `DataView` for the pipeline step (see [Actions](#actions) and [DataView](#dataview)), then runs the phases in the order given by [One loop day](#one-loop-day).
 
-    - **No rejection path.**  A group either fills (and commits) or blocks at execution.  The group's `outcome` and `per_action_fill_status` are written once by `finalize`.  A missing price (no observation on that calendar-valid day) is a group outcome: the execution backend decides it, the engine writes one execution-group record `blocked(code="DATA_MISSING")` (plus the single warning) and does **not** commit to the book.  An order built but blocked is discarded before persistence — never added then removed.  The signal is responsible for not emitting on a closed market (see [BaseSignal](#basesignal)).
-    - *Implementation note:* the position book and trade-history snapshot are now built **every** day (the `requires_*` gates are gone), an O(#trades) cost that is negligible at strategy trade counts.
+- After conversion, `_validate_no_duplicate_structure_mods` raises `ValueError` when two orders in the day's groups target the same existing `structure_id`.
+- Each record and its `OrderGroup` are dispatched in order to `_dispatch_order_group`: execute, append the execution record, finalize the action record, and commit only when the outcome is `FILLED`. On a missing price, `SimulatedExecution` builds the blocked record (`blocked_code="DATA_MISSING"`, with per-order `probe_status`) and emits the single warning; the engine appends that record, finalizes the action record with the per-action fill status and does not commit, so a built-but-blocked structure is never added to `trade_history` or `active_trades`. There is no rejection path (see [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer), [BaseSignal](#basesignal) and [Pipeline](#pipeline)).
 
-    - *Snapshot risk:* `build_position_book` copies
-      each measure's latest `LegState.risk_measures` value into
-      `LegSnapshot.risk_measures` through `_snapshot_risk_measures` (a fresh
-      dict each call; an empty series, or a `NaN` latest value, is omitted
-      rather than handed to the signal).  `_compute_risk_for_date(T)` runs
-      immediately before the snapshot, so the value carried is that date's.
-      The book is the signal's only view of risk (see [PositionBook](#positionbook)), which is why the copy
-      matters: without it a hedge signal cannot see the delta it is hedging.
-      `component_pnls` is still hardcoded empty and follows `pnl_calculator`.
-
-3. **Compute risk** - see [Risk](#risk).
-
-4. **Move to next day.**
-
-- After the backtest loop, `run()` returns a **`BacktestResult`** — a frozen dataclass containing:
-  - `trade_history: tuple[Trade, ...]` — every trade ever opened (immutable).
-  - `trading_days: tuple[str, ...]` — the full simulation calendar (date strings).
-  - `active_trades: tuple[Trade, ...]` — any trades still open at simulation end.
-  - `last_processed_date: str` — the final date processed (empty string if no trading days).
-  - `execution_log: tuple[ExecutionGroupRecord, ...]` — the run's execution records, each complete at construction.
-  - `action_group_log: tuple[ActionGroupRecord, ...]` — the run's emitted action groups, one record each, finalized in place.
-  - `order_mapping: OrderMapping` — the frozen conversion sidecar; an empty run returns an empty mapping.
-  This single object is the durable output: it carries every trade and its positions, both logs' records (`action_group_log`, `execution_log`) and the `OrderMapping`. The caller passes `result.trade_history`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)`. Resuming a run from it is **not implemented**: `run()` resets its logs and book unconditionally, and a continuation needs the action log seeded into a fresh run so a signal's `ctx.action_group_log` sees the prior history . The backtester itself has no dependency on the `Summary` or `CostModel`.
-
-- **No cost or summary logic inside the backtester.** Execution facts are recorded on the execution log but not costed; the `Summary` and `CostModel` are entirely external. This allows changing cost assumptions, FX rates, metric specs, or filtering rules without re‑running the simulation.
-
-- **Immutability:** `BacktestResult` uses tuples to prevent accidental addition/removal of items after a run. The individual `Trade`, `StrategyStructure` and `LegState` objects are not recursively frozen: no deep-freeze protocol is implemented, so a saved object can still be mutated. `Summary` only reads, so a deep freeze would not change it.
+After the loop, `run()` freezes the order mapping builder and both logs and returns a frozen `BacktestResult` with fields `trade_history`, `trading_days`, `active_trades`, `last_processed_date`, `execution_log`, `action_group_log` and `order_mapping`. The tuple fields are frozen, but the `Trade`, `StrategyStructure` and `LegState` objects inside remain mutable because no deep-freeze protocol exists. The caller passes `result.trade_history`, `cost_model`, `result.trading_days`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)` (see [Summary](#summary)); the backtester has no dependency on `Summary` or `CostModel`.
 
 ## Analysis
 
-Everything after the run: dataset, currency, missing data, cost, reports.
+The Analysis layer turns a completed run into reports: it derives cost from the execution log, builds the structure data, handles missing data, converts to base currency, builds the report tree from a spec validated when `Summary` is constructed, and optionally writes output. The stages are [CostModel](#costmodel), [StructureDataset](#structuredataset), [MissingData](#missingdata), [BaseCurrency](#basecurrency), [Reports](#reports), [SpecValidation](#specvalidation), [ReportWriter](#reportwriter) and [Summary](#summary).
 
-Cost and FX are post-processing, and a spec change never re-runs the loop (D-013, D-006); see [CostModel](#costmodel) and [BaseCurrency](#basecurrency).
-
-### StructureDataset
-
-**Dataset unit: the structure.**  `Summary` dataset is one row per **structure**, not per leg.  Each row carries
-`trade_id`, `trade_entry_date`, `structure_id`, `ticker`, `currency`,
-`underlying`, `tags` (structure tags), `gross` (the signed sum of the
-structure's leg daily P&L series), `cost` (the structure's log-derived cost
-series, zero-filled), `net` (`gross − cost`), and `*_ts` (the per-leg sum of
-each risk measure).
-The per‑leg keys `leg`, `leg_id`, `multiplier`, `params`, and `pricing_inputs`
-are no longer emitted.  Leg P&L series in one structure must share a length and
-index; a mismatch raises with the structure id.
-
-### BaseCurrency
-
-The conversion itself is step 4 of `Summary.generate` (see [Summary](#summary)); this section owns its inputs and outputs - the FX factor each structure is converted with, and the columns and views that expose it.
-
-The base‑currency series from all structures are then aggregated to form the single portfolio‑level equity curve, attribution tables, and risk summaries. Portfolio‑level reports (`equity_curve`, `metrics`, `drawdown_table`, `hit_ratio`, `periodic_metrics`, `trade_summary`) always consume the base‑currency dataset.
-The FX spot factor used for each conversion is included in the by‑underlying base‑currency sub‑reports (as an additional column, e.g., `fx_EURUSD`), so that the user can distinguish FX‑driven P&L from underlying‑driven P&L.  The overall portfolio equity curve does not carry FX columns. The factor rides the sub-report's `StructureDataset` (`dataset.fx`), not the `build()` call: only the report that knows which view it is building sets it, and every other report reads `None`.
-`by_underlying` accepts a `currency` key (`"base"` default, `"local"`, or `"both"`) to emit base‑currency, local‑currency, or dual (suffixed `_local`) per‑underlying sheets.
-
-An underlying that **spans currencies** is base‑only: the base dataset is already converted per structure, so no single `fx_` column applies and no local report is produced.  Under `currency="local"` such a group raises (`ValueError`); under `"both"` the secondary local pass skips it.  Grouping the two conditions in one place is what keeps a multi‑currency underlying from silently producing a mixed‑currency sheet.
-
-If `fx_provider` is `None`, no cross‑currency aggregation is performed. Local‑currency series are kept separate, and any report that inherently requires a single‑currency portfolio (e.g., `'equity_curve'`, `'metrics'`, `'drawdown_table'`) will either be omitted or produced in a per‑underlying/currency breakdown.
-
-**Hedged‑notional assumption.** The initial notional is assumed to be hedged, so FX movements affect only the profit and loss of the position, not the principal. The `capital` parameter is always in the base currency.
-
-### MissingData
-
-- `missing_data_mode`: string, `'allow_partial'` (default), `'all_or_nothing'`. Applies to **all** reports in this run. To compare different missing‑data modes, call `generate()` again with a different value.
-
-  - `'allow_partial'` (default): Structure NaNs in P&L series are treated as zero; the true economic P&L is preserved. Risk series (`*_ts`) are zero‑filled at aggregation (`fillna(0.0)`), so a missing risk day reads as a measured zero — the registered defect described under step 2 below. It now fires for **genuine local** gaps only: an FX gap is bridged by the carried rate (step 4) and never reaches aggregation as `NaN`.
-  - `'all_or_nothing'`: For every trade, if any structure has genuine missing data on a day, the P&L of all structures in that trade is zeroed and deferred to the next valid trading day. This prevents one‑sided P&L moves from creating artificial drawdowns. Risk series (`*_ts`) are forward‑filled within the trade with the last known value on those days. Structures from different trades are not affected by each other. An **FX gap is not missing data**: the rate is carried before conversion (step 4), so the day reports a bridged value instead of being zeroed and deferred.
-
-**Alignment implementation.**  The `'all_or_nothing'` mode is
-`missing_masks` + `apply_missing_masks` over
-`group_structures_by_trade`: per trade, union the structures' genuine `NaN`
-masks on the trading-day index (`missing_masks`), then re-derive each P&L
-series from the masked cumulative sum so the deferred day lands on the next
-valid day, and forward-fill `*_ts` series before reindexing them
-(`fill_value=0.0`) — `apply_missing_masks`.  **The masks are computed once**,
-from the local-currency rows before any mutation, and the same dict is applied
-again to the converted rows: a local gap on a live, moving-rate day still
-produces a base-currency revaluation that has to be suppressed.  Applying a
-mask twice is a no-op: `*_ts` series are idempotent by nature (forward-fill of
-a filled series, reindex of an aligned one), and the P&L branch short-circuits
-once no masked day carries a value.
-
-**Extensibility for future series types:**
-
-The adjustment logic in `'all_or_nothing'` mode automatically handles any new time‑series fields stored on a leg, based on their naming convention:
-- Series ending in `_pnl` (component P&L) follow the same cumsum‑drop‑diff deferral as gross/cost/net.
-- Series ending in `_ts` (the risk-measure time series) receive a forward‑fill on masked days.
-In `'allow_partial'` mode this pre-pass does not run.
-No changes to the `Summary` code are required when new decomposition or risk measures are added; only the pricer and backtester need to populate the new fields.
+Cost and FX are post-processing, and changing the cost model, FX source or report spec never re-runs the loop ([D-013](DECISIONS.md#d-013-cost-derives-from-the-execution-log), [D-006](DECISIONS.md#d-006-currency-conversion-is-post-processing)).
 
 ### CostModel
 
-Transaction costs are fully decoupled from the backtester’s daily P&L loop and
-are **derived from the execution log**, not from a per‑structure event log.
+`CostModel` (`backtester/analysis/cost_model.py`) derives transaction cost from a finished run's execution log and order mapping; the backtester and the structures store no cost. `CostModel(calculators, data_feed=None)` exposes `compute_costs(records, mapping) -> dict[str, pd.Series]`: one series per `structure_id` with at least one filled order, with index name `date`, series name `cost` and an index sorted ascending; an empty input returns `{}`. The records are execution records, each embedding its `OrderGroup` and carrying per-order `fills` with the completed `Contract`, signed size and execution price. `mapping` is the `OrderMapping` used for `structure_for_order(order_id)`. Only `FILLED` groups contribute costs; every other outcome is skipped, and a `BLOCKED` group has no costs. Every filled order is aggregated per structure per day, and several orders of one structure on the same day sum into one value.
 
-**Inputs.**  The `CostModel` reads
+`BaseCostCalculator.compute_cost(order_id, fills, data_feed=None) -> float` returns the cost in the leg's local currency. `calculators` is a mapping keyed by `(asset_class, instrument)`, taken from the order's first leg (`order.legs[0].contract`) and matching the key shape the dispatcher uses. Fills carry everything a fixed calculator needs; the optional `data_feed` is passed to calculators for time-, size- or market-dependent costs. `EquityCostCalculator(bps)` charges `sum(abs(fill.price * fill.signed_size)) * bps / 10000` per order. The `abs()` makes the cost a positive charge on both opens and closes for long and short positions.
 
-- `BacktestResult.execution_log` — one `ExecutionGroupRecord` per order group,
-  each **embedding** the group it is about, so the group's `orders` and
-  per‑order `fills` travel with it (each `LegFill` has the completed
-  `Contract`, the signed size and the execution price); and
-- `BacktestResult.order_mapping` — the frozen sidecar giving
-  `structure_id = mapping.structure_for_order(order_id)` and the
-  `action_group_id ↔ order_group_id` pair.
+**Worked example.** With `bps=10`, a fill of 100 shares at 450 costs `abs(450 * 100) * 10 / 10000 = 45.0`. An unwind fill of `-100` shares at 455 costs `abs(455 * -100) * 10 / 10000 = 45.5`, so both sides of the round trip are charged positively.
 
-Everything the cost model needs is therefore already on the log; nothing is
-re‑resolved or re‑priced, and the backtester performs no cost arithmetic.
+`compute_costs` refuses a gap with `ValueError` instead of treating it as free: an order with no legs; no calculator for the order's `(asset_class, instrument)`; a `FILLED` record with no fills for the order; and an ownership edge with an explicit `None` structure id. A calculator that returns `0.0` is the explicit way to mark an instrument free. Only `EquityCostCalculator` is built. `pricer.compute_cost_exposure` is not called by the framework and its result is never stored; it is the seam for cost models that need cost exposures from pricers, for example vega for options, and it is annotated `dict[str, float] | None`, giving no key-level type guarantee to a caller (see [BasePricer](#basepricer) and [Commit](#commit)).
 
-**`CostModel.compute_costs(records, mapping) -> dict[structure_id, pd.Series]`**
+### StructureDataset
 
-```python
-for record in records:                    # one per order group
-    if record.outcome is not FILLED:      # BLOCKED groups cost nothing
-        continue
-    for order in record.order_group.orders:
-        contract    = order.legs[0].contract
-        calculator  = calculators.get(              # unknown pair -> ValueError
-            (contract.asset_class, contract.instrument)
-        )
-        fills       = record.fills.get(order.order_id, ())
-                                              # empty -> ValueError
-        structure   = mapping.structure_for_order(order.order_id)
-                                              # explicit None -> ValueError
-        cost        = calculator.compute_cost(order.order_id, fills, data_feed)
-        accumulate cost[record.date] under `structure`
-# return {structure_id: pd.Series(date -> cost).sort_index()}
-```
+`StructureDataset` (`backtester/analysis/structure_dataset.py`) is the report boundary: it carries the structure data in local and base currency views. `Summary` passes `StructureDataset(local=structure_data, base=base_structure_data)`, and reports read `dataset.base` unless they explicitly read both views. `dataset.fx` is an `FxFactor(pair_key, factor)` or `None`: it is set only on a per-underlying base sub-dataset whose underlying has one non-base currency and a cached factor, and it is `None` on every dataset `Summary` builds, so the portfolio equity curve has no FX column. Only `equity_curve` (`EquityCurveReport`) reads it, to add an `fx_<local><base>` column (for example `fx_EURUSD`).
 
-**`BaseCostCalculator.compute_cost(order_id, fills, data_feed=None) -> float`**
-receives the order's `LegFill` tuple and returns the cost in the leg’s local
-currency.  Costs are keyed by **structure**, so the `Summary` subtracts the
-structure's cost series from its gross P&L.
+`extract_structure_data` builds one dict per structure over `trade.structure_history`, so closed structures remain in the data. Each dict has:
 
-**Key design properties:**
+- `trade_id`, `trade_entry_date` (the trade's entry date), `structure_id`, `ticker`, `currency`, `underlying` and `tags` (structure tags).
+- `gross`: the sum of the legs' `daily_total_pnl` Series, indexed by the trading dates from the structure's entry date.
+- `cost`: the structure's cost series reindexed to the `gross` index with `fill_value=0.0`.
+- `net`: `gross - cost`.
+- `f"{measure}_ts"` for each risk measure: the sum of that risk measure across the structure's legs. Each non-empty series must match the length of `gross` and uses the `gross` index.
 
-- **Costs can be changed without re‑running the backtest.**  The run produces
-  gross P&L, the execution log and the mapping; changing cost assumptions only
-  re‑computes the cost series.
-- **Cost granularity matches the structure.**  Costs are incurred at trade
-  entry, rolls, and each unwind, and are aggregated per structure per day.
-- **Notional from the fill, not from stored per‑unit metrics.**  A calculator
-  reads `fill.price` and `fill.signed_size` directly.  `pricer.compute_cost_exposure`
-  is still available as a pricer capability but is **not** called by the
-  framework and its result is never stored.
-- **`compute_cost_exposure` is untyped.**  It returns a raw
-  `dict[str, float] | None` (`{"notional_per_unit": …}`,
-  `{"vega_per_contract": …}`), so a calculator that reads it gets no static
-  guarantee a key exists.
-- **Cost calculators are keyed by `(asset_class, instrument)`** -- the same key
-  shape the dispatcher uses, so the calculator is selected by both the broad
-  class and the specific instrument.  Equity spot: a fixed bps on notional;
-  options: e.g. a function of vega; swaps: e.g. a function of dv01.  An unknown
-  tuple raises: `compute_costs` refuses an order it cannot cost rather than
-  reporting it as free, and a calculator returning `0.0` is the explicit way to
-  say an instrument is free.  Because the key comes from the
-  order's first leg, a combination quoted as one package would need the
-  calculator chosen by structure composition, which is deferred.
-- **Extensible from fixed to dynamic models.**  A calculator may take the
-  optional `data_feed` for time/size/market‑dependent cost without any change
-  to the backtester or trade classes.
+Alignment and extraction errors raise `ValueError` naming the structure and, where the check walks a trade, the trade. The per-structure alignment rules apply when a leg's `daily_total_pnl` is non-empty:
 
-**Cost gaps are refusals, not silences.**  `CostModel.compute_costs` refuses
-an order it cannot cost, in four places: no calculator for the
-`(asset_class, instrument)` pair; an order with no legs; a `FILLED` record
-that carries no fills for the order; an ownership edge with an explicit `None`
-structure id.  Each raises `ValueError` naming what it refused — the
-`order_id`, or the pair.  A `BLOCKED` group is still skipped: it has no costs
-by definition.  `compute_cost` still returns a plain `float`, but an
-understated series is now unreachable: either every filled order is costed or
-the run stops.  The `cost_data_gaps` series is retired with the
-skips — there is no silent gap left to report.
+- Date errors: a missing or blank structure `entry_date`, or an entry date or trade exit date not in `trading_days`, raise.
+- Calendar and trade-window overruns: P&L extending past the simulation calendar or past the trade window raises.
+- Structural errors: a structure with no legs, leg P&L series with differing lengths or indexes, and a non-empty `*_ts` series whose length differs from `gross` raise.
 
-**The default `EquityCostCalculator`** takes a `bps` argument and charges
-`sum(abs(fill.price × fill.signed_size)) × bps / 10000` per order. The `abs()`
-makes cost a positive charge on both opens and closes, for longs and shorts
-alike, which is the only part of the arithmetic that is not obvious.
+`extract_structure_data` emits no component `_pnl` columns; component P&L is a forward extension that would require changes in the extractor, `apply_missing_masks`, base-currency conversion and the reports as well.
 
-Derivative cost models (vega/dv01) are out of scope.
+### MissingData
+
+Missing-data handling (`backtester/analysis/missing_data.py`) is controlled by `missing_data_mode`, which decides how a date with a missing P&L value is reported. It is a top-level `Summary` spec key read and validated in `Summary.__init__`: only `'allow_partial'` and `'all_or_nothing'` are accepted, and any other value raises `ValueError`. It applies to all reports in the run and is fixed on the instance, so comparing two modes requires constructing a new `Summary(spec)`.
+
+- `'allow_partial'` (default): a missing P&L value counts as zero at aggregation, and the rest of the structure's data is reported normally. Risk `*_ts` series are zero-filled at aggregation too, so a missing risk day reads as a measured zero. An FX gap is bridged by the carried rate during conversion and never reaches aggregation as `NaN`.
+- `'all_or_nothing'`: each trade gets one mask. If any structure in that trade has `NaN` in `gross` on a date, that date is masked for every structure in the trade. For `gross`, `cost`, `net` and any `_pnl` series, masked days are set to `0.0`, and the amount from each masked day is added to the next unmasked day (if there is one). `*_ts` series are forward-filled and reindexed to `trading_days` with `fill_value=0.0` for every structure of the trade on all days, not only masked days. A mask never crosses trades: a gap in one trade does not mask another trade's days.
+
+**Worked example.** Two structures, A and B, in the same trade over four trading days:
+
+| Structure | 2024-01-02 | 2024-01-03 | 2024-01-04 | 2024-01-05 |
+|---|---:|---:|---:|---:|
+| A `gross` (local) | 0 | 10 | `NaN` | 4 |
+| B `gross` (local) | 0 | 5 | 6 | 0 |
+
+A is missing on 2024-01-04, so the trade's mask covers that date for both structures. Under `all_or_nothing` the resulting `gross` series are:
+
+| Structure | 2024-01-02 | 2024-01-03 | 2024-01-04 | 2024-01-05 |
+|---|---:|---:|---:|---:|
+| A `gross` | 0 | 10 | 0 | 4 |
+| B `gross` | 0 | 5 | 0 | 6 |
+
+B's 6 on 2024-01-04 is zeroed there and lands on the next unmasked day, 2024-01-05, adding to the 0 that was already there. A's `NaN` becomes 0 and its 4 stays on 2024-01-05. Both totals are unchanged: A sums to 14 and B sums to 11.
+
+In `'all_or_nothing'` with `fx_provider`, masks are computed once from the local structure data before any mutation and applied a second time to the base-currency view after conversion (see [BaseCurrency](#basecurrency)). A mask is one per trade, the union of each structure's `gross.isna()` reindexed over `trading_days`; it describes the local data, not the currency that data is expressed in, so the same masks serve the converted view. Base-currency structures share their Series with the local dicts and are already masked, so the second pass leaves them unchanged. Converted structures get new Series from conversion, which can put a nonzero base-currency value back on a masked day for `gross`, `cost`, `net` and `_pnl`: even when local P&L is zero that day, a rate move revalues the running position. The second pass zeros that value again and defers it to the next unmasked day. The `*_ts` branch only repeats the forward-fill and reindex. Reapplying the masks is bit-identical for already-zeroed dicts: the P&L branch short-circuits when no masked day carries a nonzero value, and the `*_ts` branch is naturally idempotent.
+
+### BaseCurrency
+
+`build_base_structure_data` (`backtester/analysis/base_currency.py`) converts the local structure data to the base-currency view used by reports. Conversion runs per structure dict whose `currency` differs from `base_currency`; dicts already in the base currency are copied through. It runs after missing-data handling on the local dicts (see [MissingData](#missingdata)).
+
+`gross`, `net`, `cost` and any key ending `_pnl` use the cumulative-spot method. The local series fills `NaN` with `0.0`, is cumulatively summed, multiplied by the running factor, and differenced back to a daily series: `cum_local = series.fillna(0.0).cumsum()`, `cum_base = cum_local * factor_used`, and `daily_base = cum_base.diff()`. On the first date `cum_base` is not `NaN`, `daily_base[first_valid] = cum_base[first_valid]` because `diff()` has no earlier value to subtract; remaining `NaN` days are filled with `0.0`. The method assumes the initial notional is hedged, so FX movements affect only the profit and loss of the position, not the principal; `capital` is always in the base currency. Every `*_ts` series is reindexed to the trading-day index and multiplied directly by that day's factor.
+
+Each factor is cached under `fx_<local><base>` in `Summary.fx_factors` (see [Summary](#summary)): on a miss it is requested from `fx_provider.get_conversion_series(structure_currency, base_currency, first_day, last_day)`, aligned as `factor_aligned = factor.reindex(td_index)`, and the gap-intact aligned series is stored. `factor_used = factor_aligned.ffill()` bridges missing rate observations, with no staleness bound. The raw gap-intact factor is what the `fx_` columns expose, so the column is diagnostic and does not reconcile with the converted total on a gap day. A missing provider series or an all-`NaN` factor warns and leaves the structure dict unconverted in its local values; conversion never produces an all-zeros series.
+
+If `fx_provider` is `None`, base-currency conversion is skipped and the base view is a new list holding the same local structure dicts (`base_structure_data = list(structure_data)`), not independent copies. Reports reading `dataset.base` therefore sum structures of different currencies as raw local amounts, with no error, warning or per-currency breakdown.
 
 ### Reports
 
-**Standard reports:**
+Each report is a `BaseReport` subclass registered in `REPORTS`. `BaseReport.build(summary, trades, dataset, report_config, output_name) -> dict[str, pd.DataFrame]` is the report entry point: `Summary` calls it for top-level reports, and `by_underlying` calls it for sub-reports.
 
-Standard reports are predefined templates that compute specific, well‑known outputs. They can optionally be restricted to a subset of columns and configured with report‑specific parameters.
+- A report returns separate DataFrames keyed by output name, reads the base structure data (`dataset.base`) unless stated otherwise, and returns `{}` when it has nothing to emit, so its output keys are absent from the result.
+- `report_config` arrives already validated, so a report assumes the declared types and does not revalidate it.
+- `Summary.normalize_config(config, report_name)` turns `True` into `{}` and returns a dict config unchanged, raising `TypeError` for any other shape.
+- For reports other than `by_underlying`, an `include` option, when present, is a non-empty list of tokens the report declares; omitting it produces all tokens.
+- `by_underlying`'s `include` is a non-empty mapping of report names to configs, described below.
+- Output naming lives in [ReportWriter](#reportwriter).
 
-| Report name       | Description | Options | Available `'include'` groups |
-|-------------------|-------------|---------|------------------------------|
-| `'equity_curve'` | Daily portfolio‑level equity series. | `include` | `'gross'` (cumulative gross P&L), `'cost'` (cumulative cost), `'net'` (cumulative net P&L), `'decomposition'` (daily P&L decomposition, if configured). On the per-underlying base-currency sheets only, the curve also carries the spot FX rate that underlying's rows were converted with (e.g., `fx_USDJPY`); the portfolio-level curve never carries FX columns. **When `capital` is provided:** `'gross_pct'`, `'cost_pct'`, `'net_pct'` — cumulative P&L expressed as a percentage of capital. If `'include'` is omitted, all groups are produced. |
-| `'by_underlying'` | One sheet per underlying instrument. | `include` | `'include'` is a **dictionary** mapping metric groups to their sub‑report configs. The keys are **every registered report except `'by_underlying'` itself**, and that membership is derived from the report registry at build time — registering a report is the only act needed for it to appear in each underlying's block, because there is no second list to keep in step. The consequence is that every registered report must be scopable to a single underlying; a report defined over the whole book would need an explicit exclusion. `'risk'` is listed below ahead of the report itself, as a specification. Current sub‑configs:<br>• `'equity_curve'`: `{'include': ['gross','cost','net','decomposition']}`<br>• `'trade_summary'`: `{'include': ['tags','gross_pnl','cost','net_pnl','underlying','holding_days']}`<br>• `'risk'`: `{'include': ['greeks']}`<br>• `'drawdown_table'`: `{'include': ['gross','net'], 'top_n': <int>}`<br>• `'hit_ratio'`: `{'include': ['gross','net'], 'timeframe': 'yearly'\|'monthly'}`<br>• `'metrics'`: `{'include': ['sharpe_gross', …], 'annualization': <int>}`<br>• `'periodic_metrics'`: `{'include': ['sharpe_gross', …], 'timeframe': 'yearly'\|'monthly', 'annualization': <int>}`<br>`'by_underlying'` does **not** accept a `'filter'` key directly. Wrap it in a report group to filter. |
+| Report | Options | Output |
+|---|---|---|
+| `equity_curve` | `include`: `gross`, `cost`, `net`, `gross_pct`, `cost_pct`, `net_pct` | One frame keyed by output name; cumulative series as columns. |
+| `by_underlying` | `include`: mapping of report name to config; `currency`: `"base"` (default), `"local"`, `"both"` | Flat dict of per-underlying sub-report frames, one block per underlying. |
+| `trade_summary` | `include`: `holding_days`, `tags`, `underlying`, `gross_pnl`, `cost`, `net_pnl`, `gross_pnl_pct`, `cost_pct`, `net_pnl_pct` | One row per trade, keyed by output name. |
+| `hit_ratio` | `timeframe`: `"yearly"` (default) or `"monthly"`; `include`: `gross`, `net`, `total_trades` | One row per period plus a `total` row, keyed by output name. |
+| `drawdown_table` | `top_n`: integer >= 1 (default `10`); `include`: `gross`, `net` | Separate `gross` and `net` frames; output keys follow [ReportWriter](#reportwriter). |
+| `metrics` | `include`: every `<metric>_gross` or `<metric>_net` label, plus `capital`; `annualization`: integer 1-365 (default `252`) | One row of scalar metrics. |
+| `periodic_metrics` | `timeframe`: `"yearly"` (default) or `"monthly"`; `include`: same `<metric>_gross` or `<metric>_net` vocabulary except `hit_ratio`, with no `capital` token; `annualization`: integer 1-365 (default `252`) | Indexed by period with a `total` row. |
 
-| `'trade_summary'` | One row per trade with key attributes and P&L. | `include` | `'tags'`, `'gross_pnl'`, `'cost'`, `'net_pnl'`, `'underlying'` (comma‑separated tickers), `'holding_days'` (trading days alive, business days only). **When `capital` is provided:** `'gross_pnl_pct'`, `'cost_pct'`, `'net_pnl_pct'` — trade‑level P&L expressed as a percentage of capital. Trade ID, entry date, and exit date are always included regardless of `include`. If `include` is omitted, all groups are shown. |
-| `'hit_ratio'`     | Hit ratio over a configurable timeframe, computed per trade (by entry date), not per day. | `timeframe` (default `'yearly'`), `include` | When `include` is specified, it controls which columns are produced. Supported values: `'gross'`, `'net'`, `'total_trades'`. If omitted, all three are produced. `total_trades` shows the number of trades started in each period and the overall total. The output DataFrame is indexed by the time group (e.g., year) with an additional `"total"` row at the bottom that is the hit ratio computed across **all** trades (not the average of the group ratios). |
-| `'drawdown_table'`| Top N drawdowns with dates and underwater days. | `top_n` (default 10, integer ≥ 1), `include` | Same `include` logic as `'hit_ratio'`: controls gross vs. net drawdowns. |
-| `'metrics'`       | Standard scalar metrics (Sharpe, Calmar, annualized return, max drawdown, return, hit ratio). | `include`, `annualization` (default 252, integer 1–365) | `include` specifies which metrics to compute (e.g., `['sharpe_gross', 'max_drawdown_gross']`). Each metric can be requested in `'gross'` or `'net'` form by adding a suffix (e.g., `'sharpe_gross'`, `'sharpe_net'`). If `include` is omitted, all available metrics are produced in both gross and net versions.<br><br>**Always available:** `return_gross`, `return_net` — total gross/net P&L over the whole simulation period (absolute dollar value).<br>**When `capital` is provided:** `annualized_return_gross`, `annualized_return_net` — annualised return expressed as a percentage of capital; `return_pct_gross`, `return_pct_net` — total return as a percentage of capital; `max_drawdown_pct_gross`, `max_drawdown_pct_net` — max drawdown as a percentage of capital; `capital` — the capital value used for percentage computations. |
-| `'periodic_metrics'` | Periodic breakdown of the same scalar metrics as `'metrics'`, computed over configurable time periods. | `timeframe` (default `'yearly'`), `include`, `annualization` (default 252, integer 1–365) | Same `include` groups as `'metrics'` (return, Sharpe, max drawdown, Calmar, and when `capital` is provided, annualized return, return_pct, max_drawdown_pct). Hit ratio is **not** included (see `'hit_ratio'` for that). The output DataFrame is indexed by the time period (e.g., year) with an additional `"total"` row at the bottom computed from the full simulation series. |
+Report-specific rules and edge cases:
 
-**Output format for `'by_underlying'`:**
+- `equity_curve`: `*_pct` columns appear only when `capital > 0`; an `fx_<local><base>` column appears only when `dataset.fx` is set.
+- `trade_summary`: iterates the filtered `trades`, one row per trade; totals and `underlying` come from `dataset.base`, with `underlying` joining sorted distinct `d["underlying"]` values with commas; always includes `trade_id`, `entry_date` and `exit_date`; `tags` joins the trade's tags with commas, or is empty when it has none; `holding_days` counts inclusive simulation trading days from entry to exit or simulation end and is `0` when entry is not in the trading days; percentage columns appear only when `capital > 0`.
+- `hit_ratio`: one row per time period plus a `total` row computed over all trades, not an average of group ratios; a hit ratio is the share of trades with positive total P&L and `total_trades` counts trades; columns are `hit_ratio_gross`, `hit_ratio_net` and `total_trades` as included, in that fixed order; unparsable entry dates raise `ValueError` naming the trade ids.
+- `drawdown_table`: columns `start`, `end`, `trough_date`, `peak`, `trough`, `drawdown`, `underwater_days`, plus `drawdown_pct` after `drawdown` when `capital > 0`; rows are the `top_n` deepest episodes, and a variant with no drawdown produces no frame; the running maximum is floored at `0` so opening `0` is a peak.
+- `metrics`: the `capital` column is added when `capital > 0` and `capital` is included or `include` is omitted.
+- `periodic_metrics`: indexed by period with a `total` row computed from the full series; metrics are computed over each period; periods are derived from `summary.trading_days`, and it returns no frame when that list is empty.
 
-When `'by_underlying'` is requested, the `Summary` returns a dictionary keyed by `contract.underlying` (not by ticker, so two tickers on one underlying share a group). Each value is itself a dictionary containing one DataFrame per requested metric group (e.g., `'equity_curve'`, `'drawdown_table'`, `'hit_ratio'`, `'metrics'`). The groups present depend on the `'include'` parameter. Within one underlying's block, sheets are emitted in report‑registry order — the order the reports are declared in `_registry.py` — not alphabetically and not in the order of the `'include'` mapping.
+- `by_underlying` reads `dataset.base` and `dataset.local` according to `currency`, groups rows by `d["underlying"]`, and builds each selected sub-report with a `StructureDataset` scoped to that underlying.
+- Omitting `include` builds every registered report except `by_underlying` itself, in `REPORTS` registry order; when present, `include` maps a registered report name other than `by_underlying` to that report's config, and the mapping's order is not emission order because sheets follow `REPORTS` registry order.
+- The `currency` option selects the views: `"base"` (default) reads `dataset.base`, `"local"` reads `dataset.local` and raises `ValueError` for an underlying that spans currencies, and `"both"` emits a base pass followed by a local pass that skips underlyings in the base currency and multi-currency underlyings.
+- The result is one flat dict holding each underlying's sub-report frames.
+- `by_underlying` imports `REPORTS` inside `build` to avoid a circular import while the reports package initializes.
 
-In file/sheet naming, the underlying is used directly as the sheet name (e.g., `HSI`, `SPX`). If the `by_underlying` report is inside a group, the group name is prefixed as usual (e.g., `momentum_HSI_equity_curve`). This keeps names short and matches the familiar convention of using the underlying as the identifier.
+- The metric registry is `METRIC_CALCULATORS` (`backtester/analysis/metrics_registry.py`). Its metrics are `return`, `return_pct`, `sharpe`, `max_drawdown`, `max_drawdown_pct`, `annualized_return`, `calmar` and `hit_ratio`, each requested with a `_gross` or `_net` suffix; `return_<label>` (total P&L) is always available.
+- `compute_metrics_row` is shared by `MetricsReport` and `PeriodicMetricsReport`; it imposes no column ordering of its own because the caller passes the column order, and it filters out the capital-dependent metrics `annualized_return`, `return_pct` and `max_drawdown_pct` when `capital is None or capital == 0`.
+- An unknown metric name raises `ValueError` before anything computes.
+- `default_metric_names()` returns every metric with the `_pct` family last, and `metrics` and `periodic_metrics` use that order when `include` is omitted.
+- With an explicit `include`, `metrics` and `periodic_metrics` keep the include order within each label, emitting gross columns before net columns.
 
-All standard reports return their results as separate DataFrames (or sheets, if Excel output is specified). If you want a single combined table — for example, an overall metrics row alongside per‑underlying metrics — concatenate the relevant DataFrames yourself. This keeps the `Summary` focused on data production, not presentation.
+`REPORTS` lives in `backtester/analysis/reports/_registry.py` and is re-exported by `backtester/analysis/reports/__init__.py`; it maps report names to `BaseReport` subclasses. Each report declares `config_schema`, one validator per key, and `spec_validation` reads it from the class. Adding a metric needs an entry in `METRIC_CALCULATORS`; adding a report needs a `BaseReport` subclass and a `REPORTS` entry, with any config keys it reads declared in `config_schema`. `Summary` dispatch does not change per report.
 
-**Examples with report groups:**
+A full spec example: flat reports, two filtered groups, a per-underlying breakdown and an Excel output block.
 
 ```python
 spec = {
     'reports': {
-        # Flat report – overall equity curve, no filter
         'equity_curve': {'include': ['gross', 'net']},
-
-        # Group for momentum‑tagged trades
         'momentum': {
             'filter': lambda t: 'momentum' in t.tags,
             'reports': {
@@ -1079,8 +906,6 @@ spec = {
                 'drawdown_table': {'top_n': 5}
             }
         },
-
-        # Group for carry‑tagged trades
         'carry': {
             'filter': lambda t: 'carry' in t.tags,
             'reports': {
@@ -1088,8 +913,6 @@ spec = {
                 'trade_summary': True
             }
         },
-
-        # Per‑underlying breakdown – can be wrapped in a group if filtering is needed
         'by_underlying': {
             'include': {
                 'equity_curve': {'include': ['gross']},
@@ -1104,16 +927,44 @@ spec = {
 #   equity_curve
 #   momentum_equity_curve
 #   momentum_metrics
-#   momentum_drawdown_table
+#   momentum_drawdown_table_gross
+#   momentum_drawdown_table_net
 #   carry_equity_curve
 #   carry_trade_summary
 #   HSI_equity_curve
 #   HSI_metrics
 #   SPX_equity_curve
-#   … etc.
+#   SPX_metrics
+#   ... etc.
 ```
 
-**Initialisation example (standard workflow):**
+### SpecValidation
+
+`validate_spec` (`backtester/analysis/spec_validation.py`) validates only the `reports` tree. It runs once at `Summary` construction, against the registry as it stands then; a report registered into `REPORTS` after a `Summary` is built cannot be used by that instance, while registering before construction works, and a report missing from `REPORTS` when its output is built raises `RuntimeError`. It returns `None` on success and raises on the first problem it finds. It walks the tree depth-first in the author's write order; at each node it handles a `filter` key, treats a value that is a dict containing `reports` as a group, and otherwise resolves the key against `REPORTS` and validates its config. `validate_spec` raises `TypeError` when the `reports` value is not a dict or a group's `reports` value is not a dict.
+
+- An unknown report name raises `ValueError`. A report is left out by omitting its key. A report config must be `True` or a dict; any other value, including `None`, raises `TypeError`.
+- Every config key must be declared in that report's `config_schema` and pass the key's validator: `Tokens`, `OneOf`, `Int` or `SubReports`. Unknown keys are reported before value errors, and among value errors the first key in the author's write order wins.
+- `Tokens` takes a non-empty list or tuple of strings drawn from its vocabulary; a wrong container type raises `TypeError`, and an empty list or unknown token raises `ValueError`. `OneOf` takes a string from a fixed set and rejects any other value with `ValueError`. `Int` takes an int within optional bounds; a non-integer, including `bool`, raises `TypeError`, and an out-of-range value raises `ValueError`. `SubReports` takes a non-empty mapping of report names to configs; a non-dict raises `TypeError`, and an empty mapping raises `ValueError`.
+- `SubReports` yields its sub-report configs to the validator, which validates each sub-config as that report's config. Each name is checked against `REPORTS`; unknown, self-referential and cyclic names raise `ValueError`. The cycle check tracks report names already being validated on the current branch, not group keys, so a group named after a report does not trip it.
+- A report group is a dict carrying `reports`. It takes only `filter` and `reports`; any other group key raises `ValueError`. Its `reports` value must be a dict, otherwise `TypeError`; its `filter` is required and must be callable.
+- The root `filter` is optional. A missing group `filter` or any non-callable `filter` at any level raises `ValueError`. Group filters combine with enclosing filters by logical AND. A report config never carries a `filter` key.
+
+### ReportWriter
+
+`output` is a top-level `Summary` spec key, read in `Summary.__init__`. The writer module `backtester/analysis/report_writer.py` validates it with `validate_output_spec` and writes frames with `write_results`. When `output` is absent or `None`, `generate` writes no files. `validate_output_spec` runs in `Summary.__init__`, so a bad output block fails at construction, and again in `write_results`, so direct callers get the same check.
+
+`validate_output_spec(output_spec) -> tuple[str, str]` returns `(format, path)` with defaults filled in. `output` must be a dict, otherwise `TypeError`; an empty dict or an unknown key raises `ValueError`. The allowed keys are `format` and `path`, with defaults `format="csv"` and `path="summary_output"`. `format` is `"excel"`, `"csv"` or `"parquet"`; any other value raises `ValueError`. `path` must be a non-empty string; a non-string or empty value raises `ValueError`.
+
+- `format="excel"`: writes one workbook with one sheet per report, creates missing parent directories, truncates each sheet name to 31 characters, and uses `path` as the workbook path without a framework suffix check (for example `'results/backtest.xlsx'`). The 31-character truncation map is computed and checked for collisions before the parent directory is created or the workbook is opened; two output names that truncate to the same sheet name raise `ValueError` naming both keys, a collision writes nothing, and no sheet name is silently renamed. Sheets are written in the order their frames appear in `results`.
+- `format="csv"` or `"parquet"`: treats `path` as a directory, creates it if needed, and writes `<name>.csv` or `<name>.parquet` per report in the order their frames appear in `results`.
+
+Output naming: an ordinary report's output name is the underscore-joined enclosing group names followed by the report name. `drawdown_table` appends `_gross` and/or `_net` to that name. `by_underlying` ignores its `output_name` and produces keys of the form `<underlying>_<subreport>`, with `_local` appended on the `both` local pass; its keys never include `by_underlying` and are never prefixed by an enclosing group name.
+
+### Summary
+
+`Summary` (`backtester/analysis/summary.py`) is the analysis entry point. Construct it once from a spec dict, then call `generate()` with the saved run output to build the report tree and optionally write it. The constructor takes a single dict whose allowed top-level keys are exactly `reports`, `missing_data_mode` and `output`. A non-dict spec raises `TypeError`; an unknown key raises `ValueError`. The constructor copies the spec containers and keeps callables by reference, then validates the `reports` tree, the missing-data mode and the `output` block. It does not re-read the spec later: per-call inputs passed to `generate()` may change between calls, while changing the spec requires constructing a new `Summary(spec)`. `reports` defaults to `{}` and `output` to `None`; `missing_data_mode` defaults to `'allow_partial'` and accepts only `'allow_partial'` or `'all_or_nothing'`, as described under [MissingData](#missingdata). The `reports` tree follows [SpecValidation](#specvalidation), and `output` follows [ReportWriter](#reportwriter).
+
+A standard initialization constructs a `Summary` from a spec dict:
 
 ```python
 spec = {
@@ -1130,106 +981,61 @@ spec = {
 summary = Summary(spec)
 ```
 
-- A `BaseMetricCalculator` ABC and registry (`backtester/analysis/metrics_registry.py`) provide pluggable metric calculators for sharpe, max_drawdown, return, return_pct, annualized_return, calmar, and hit_ratio. The shared helper `compute_metrics_row` is used by `MetricsReport` and `PeriodicMetricsReport`; it imposes no ordering of its own — the caller passes the column order — and an unknown metric name raises `ValueError` before anything computes. The registry's default order is `default_metric_names()` (every metric, the `_pct` family last). Capital‑dependent metrics (annualized_return, return_pct, max_drawdown_pct) are automatically excluded when no capital is set.
-- A `BaseReport` ABC and registry (`backtester/analysis/reports/`) provide pluggable report classes for each standard report: equity_curve, trade_summary, metrics, periodic_metrics, hit_ratio, drawdown_table, and by_underlying. The `REPORTS` dict lives in `_registry.py`, which `__init__.py` re-exports, and maps string names to concrete report classes. Each report declares `config_schema`, one validator per key, and `spec_validation` reads it from the class, so adding a report needs no edit there.
+`generate` accepts the saved run output with this signature:
 
-- Adding a new metric or report requires only a new class and a registry entry; the `Summary`'s dispatch code never changes.
+```python
+generate(trade_history: list[Trade], cost_model: CostModel, trading_days: list[str], base_currency: str = "USD", fx_provider: FxRateProvider | None = None, capital: float | None = None, execution_log=None, order_mapping=None) -> dict | None
+```
 
-### SpecValidation
+- `cost_model`: may be `None`. When it is not `None`, both `execution_log` and `order_mapping` must be provided or `generate` raises `ValueError`, and the cost map is `cost_model.compute_costs(execution_log, order_mapping)`; otherwise the cost map is `{}`.
+- `base_currency`: the base currency that conversion targets (default `"USD"`); without `fx_provider` no conversion occurs (see [BaseCurrency](#basecurrency)).
+- `fx_provider`: optional `FxRateProvider` wrapping the `DataFeed`. When provided, structures whose `currency` differs are converted; when omitted, conversion is skipped (see [BaseCurrency](#basecurrency)).
+- `capital`: optional capital amount; its effect on metrics and percentage columns is described under [Reports](#reports).
+- Report options (`include`, `annualization`, `timeframe`, `top_n`, `currency`) are per report. The global inputs affecting every report are `base_currency`, `fx_provider` and `capital` passed to `generate`, plus `missing_data_mode` in the `Summary` spec.
 
-`validate_spec` checks the spec dict once, at construction: an unknown report name raises, and a key the report does not declare raises, because each report class declares its own `config_schema`.
+The run proceeds in this order:
 
-A report is left out by omitting its key; `None` is not a second way to disable one, and every key in its config must be one the report declares. `include` is either absent — meaning all — or names at least one entry.
+- Build the structure data from `trade_history`, the cost map and `trading_days` (see [StructureDataset](#structuredataset)).
+- Apply missing-data handling to the local dicts (see [MissingData](#missingdata)).
+- Convert the structure data to base currency when `fx_provider` is provided, reapplying the `all_or_nothing` masks to the converted view (see [BaseCurrency](#basecurrency) and [MissingData](#missingdata)).
+- Build the report tree report by report, applying each report's effective filter to the trade history before building that report (see [SpecValidation](#specvalidation) and [Reports](#reports)).
+- Write output when `output` is configured (see [ReportWriter](#reportwriter)).
 
-A report group exists to scope a filter: `filter` is **required** and must be callable, and every report inside the group sees the trades it admits, conjoined with any filter above it. A group without a filter is refused at construction — it would emit a duplicate of its parent's reports under a new name, which is never what was meant.
+`Summary` is a plain Python object and can be subclassed or composed with other analysis code. Report-facing properties and helpers:
 
-### ReportWriter
+- `capital`, `trading_days`, `base_currency`: the values of the most recent `generate()` run.
+- `fx_factors`: the live aligned-factor cache mapping from the most recent `generate()`; the binding is read-only, the mapping is populated in place during conversion, and callers must not mutate it (see [BaseCurrency](#basecurrency)).
+- `get_daily_series`, `get_cumulative_series`, `get_trade_totals`: shared helpers reports call with the structure dicts for a daily sum, a cumulative sum and per-trade totals; they use the `Summary` caches.
+- `normalize_config`: static helper returning a report's config as a dict (see [Reports](#reports)).
 
-- `output`: optional output configuration.  
-  - `'format'`: `'excel'`, `'csv'`, or `'parquet'`.  
-  - `'path'`: the file path to write to.  
-  For Excel, each report becomes a separate sheet within a single workbook. The path must include the `.xlsx` file extension (e.g., `'results/backtest.xlsx'`).  
-  For CSV/Parquet, `path` is a directory (e.g., `'results/'`) — each report becomes a separate file within that folder. No file extension is needed.  
-  An output name is the underscore‑joined path of all enclosing group names, the report name, and for `'by_underlying'` the underlying ticker. The string `by_underlying` does **not** appear in the output name; it is a report template, not a naming component.  
-  Reports are returned as a dictionary of DataFrames, keyed by their output names.
-
-Parameters that affect computation (annualization, cost inclusion) are specified per report, not globally, so that only the reports that need them carry the extra configuration.
-
-### Summary
-
-The `Summary` class provides standard reports – predefined templates for common analyses. For raw data extraction, `DataExtractor` is specified but not built.
-
-**Summary specification (the spec dict):**
-
-The `Summary` constructor takes a single dictionary with the following keys:
-
-- `reports`: a dictionary that defines the reports to generate.  
-  - The dictionary may optionally contain a top‑level `'filter'` key – a callable that applies to every report in this dictionary.
-  - Every other key is either a **report name** or a **group name**.
-    - If the key maps to a dictionary that itself contains a `'reports'` key, it is treated as a **report group**. A group must have a `'filter'` key, which applies to all reports inside it.
-    - Otherwise, the key is a **report name**, and its value is the report config (which may be `True` or a sub‑dictionary with options like `'include'`, `'annualization'`, etc.). Reports do **not** accept a `'filter'` key; filtering is handled entirely by the root filter and group filters.
-
-  Groups can be nested arbitrarily. A report’s effective filter is the logical AND of the root `'filter'` and the filters of all enclosing groups.
-
-**`generate()` cost sources.**  `generate(trade_history, cost_model,
-trading_days, ..., execution_log=None, order_mapping=None)` derives the cost
-map from `cost_model.compute_costs(execution_log, order_mapping)`.  If a
-`cost_model` is supplied without both sources, `generate` **fails loud**.
-`generate` builds the structure rows once, converts them to the base currency
-when an `fx_provider` is supplied, and passes both lists to the report tree;
-nothing is retained on `Summary`.  Per-structure inspection belongs to the data extractor,
-which is not built yet.
-
-**Primary method:**
-
-- `generate(trade_history: list[Trade], cost_model: CostModel, trading_days: list[str], base_currency: str = "USD", fx_provider: FxRateProvider | None = None, capital: float | None = None) -> dict | None`
-  Applies the cost model (for standard reports that need it), handles missing data, and produces the requested reports.  
-  `base_currency` is the currency in which portfolio-level reports are consolidated (default `'USD'`).  
-  `fx_provider` is an optional `FxRateProvider` wrapping the `DataFeed`; when provided, every leg whose `currency` differs from `base_currency` is converted (cumulative-spot method for P&L/cost/component PnL, direct spot multiplication for risk measures).  
-  `capital` is an optional parameter that enables percentage versions of return, drawdown, and annualised return. When provided and positive, `annualized_return` is expressed as a percentage of capital, and `return_pct`, `max_drawdown_pct`, and `drawdown_pct` (in drawdown tables) are added. When omitted, `annualized_return` and all `_pct` columns are not produced; `return` (total absolute P&L) is always available.  
-  - **If `fx_provider` is provided**, local‑currency P&L is converted to the base currency and portfolio‑level metrics are computed.
-  - **If `fx_provider` is omitted**, no cross‑currency aggregation is performed. Reports that require a single‑currency portfolio are either omitted or broken down by underlying/currency.
-  `capital` is always assumed to be denominated in `base_currency`.
-
-**Processing steps (inside `generate`):**
-
-   1. **Local‑currency gross P&L (per leg):** Read `daily_total_pnl` from every leg. `NaN` values are preserved. The opening‑day 0.0 P&L (and any pricing inputs) are recorded by the backtester at trade creation, so the Summary no longer prepends a zero on the entry date.
-
-   2. **Aggregation and missing‑data handling:** Apply the `missing_data_mode` semantics defined in [MissingData](#missingdata) (`'allow_partial'`, `'all_or_nothing'`). In `'all_or_nothing'` mode, a day on which any structure of a trade has genuine missing data reports zero for that trade; each structure's P&L for that day is carried into the next valid day by the cumsum‑drop‑diff, so the trade's total is re‑timed, not reduced. In this mode risk series (`*_ts`) are forward‑filled by `apply_missing_masks`; under `allow_partial` they are zero‑filled by `get_daily_series`, a separate registered defect. That defect now fires only for **genuine local** gaps: an FX gap is bridged by the carried rate (step 4) and never reaches aggregation as `NaN`.
-
-  3. **Cost application:** `CostModel.compute_costs()` returns a dictionary mapping `structure_id` to a per‑structure daily cost series, each in the structure's local currency. For each structure in the trade history, the `Summary` looks up that structure's cost series and computes its local net P&L as `net_local = gross_local - cost_local`. A structure with no entry costs zero; after (see [CostModel](#costmodel)) that happens only when no `CostModel` is configured at all, because a configured model either costs every filled order or raises.
-
-  4. **Base‑currency conversion (if `fx_provider` provided):**  
-     If `fx_provider` is not `None`, for each leg whose `currency` differs from `base_currency` (default USD):
-       - The cumulative local P&L series (gross and net) and the local cost series are converted by the **cumulative‑spot method**: `cum_base = cum_local × factor_used`, then daily values are recovered by differencing. This makes the conversion path‑independent and preserves the true economic P&L: the second term `cum_local(d‑1) × (f(d) ‑ f(d‑1))` is the FX P&L on the running position.
-       - Any **component PnL** series (e.g., `delta_pnl`, `gamma_pnl`) are converted with the same cumulative method.
-       - **Risk measures** (e.g., `delta_ts`, `gamma_ts`) are converted by multiplying each day’s value by the day’s spot factor, producing base‑currency greeks that are directly comparable across all legs.
-       - A missing observation in the FX factor series is bridged with the **last known rate** (`factor_used = factor_aligned.ffill()`) *before* conversion: the rate is carried, the converted P&L is not, so a gap day still reports the FX P&L on the running position and the cumulative‑then‑difference method is unchanged. The raw factor (gap intact) is what stays cached in `self._aligned_fx_factors` and what the `fx_<pair>` column reports, so that column is **diagnostic**: on a gap day the total uses the carried rate, and `local × fx_` will not reconcile with that day's converted value. There is no staleness bound, consistent with `reference_price`. An all‑`NaN` factor is treated like a missing pair: warn, leave the structure unconverted. A missing pair file (provider returns `None`) leaves the structure in its local currency with a warning rather than producing an all‑zeros series.
-       - Conversion runs **after** missing‑data handling and cost application have been applied to the local‑currency structure data (steps 2 and 3). The `'all_or_nothing'` masks are computed **once**, from the local rows before any mutation (`missing_masks`), and applied twice (`apply_missing_masks`): locally, then to the converted rows with the same dict. The second apply is still needed — a local P&L gap on a live, moving‑rate day produces a base‑currency revaluation of the running position, which must be suppressed on that day rather than reported. Base‑currency rows are shallow copies that share their Series with the local rows, so for them the second apply is a no‑op: a masked day already holds `0.0` and there is nothing left to defer. In `'allow_partial'` mode NaN is handled implicitly by aggregation (`fillna(0.0)`).
-
-  5. **Report generation:**  
-     - Standard reports are built using predefined logic. Filters from the root `reports` dict and from any containing groups are applied. Reports do not have their own `'filter'`; all filtering is handled by the root and group levels. The data is then aggregated according to the report’s `include` spec.
-
-- All of this runs on the **already‑saved `trade_history`** — no backtest re‑run is needed. You can change any part of the spec and call `generate()` again immediately.
-
-**Extending the Summary module:**
-
-- Add a standard report by writing a `BaseReport` subclass and registering it in `REPORTS`; `Summary`'s dispatch code never changes. For raw data extraction, extend the `DataExtractor` class instead (not built yet).
-- The `Summary` class is a plain Python object; you can subclass it or compose it with your own analysis functions.
-
-**Internal architecture:**
-
-- The `Summary` class owns only the shared state (structure data, trading days, capital, missing‑data mode) and exposes public caching helpers (`get_daily_series`, `get_cumulative_series`, `get_trade_totals`) to all registered reports. It dispatches report generation through the `REPORTS` registry with no hard‑coded `_build_*` methods.
+Run-scoped state resets at the start of each `generate()` call.
 
 ## Constructing a run
 
-The objects are created once, in the order below, and reused across the backtest and any validation folds.
+The data feed, providers, pricers, calendar provider and signal can be created once and shared. A `Backtester` is bound to one `BacktestConfig`, and a `Summary` to one spec. Reporting reads the saved `BacktestResult` plus an optional cost model and FX provider.
 
-1. Create the `DataFeed` with a `CsvBackend`.
-2. Create the typed data providers, passing each the `DataFeed` (see [TypedProviders](#typedproviders)).
-3. Create the pricers, passing each only the typed providers it requires (see [BasePricer](#basepricer)). A pricer takes no `CalendarProvider` and never decides whether a day is tradable. Where an instrument has terms, the pricer resolves them from the trade date — a `1M` tenor matures one month from T — and may fill T-live terms at execution.
-4. Create the `CalendarProvider`, passing it the `DataFeed`. Holidays are served through the backend contract exactly like prices, so it is built the same way as the typed providers (see [CalendarProvider](#calendarprovider)).
-5. Create the signal, passing it the `CalendarProvider` if it should gate on tradability. It reads market data only through the T-1-clamped `DataView` the loop builds.
-6. Assemble the `asset_class_configs` dictionary. Each entry's `AssetClassConfig` bundles the `pricer`, the `risk_measures` list and `record_pricing_inputs`; `pnl_calculator` stays `None` until a P&L decomposition exists.
-7. Create the `Backtester` with the config: `start_date` and `end_date`, the signal, `asset_class_configs` keyed by `(asset_class, instrument)`, the `calendar_provider` (no default, so leaving it out raises `TypeError`), `simulation_calendar_codes`, the `data_feed` (it defaults to `None`, and conversion raises `ValueError` without it), and the `execution_backend`, which defaults to `SimulatedExecution`.
-8. After the backtest, create a `Summary` with the desired summary spec, a plain dict validated by `analysis/spec_validation.py`, and call `summary.generate(trade_history, cost_model, ...)` to produce the requested reports.
+```python
+backend = CsvBackend(base_dir="market_data")
+data_feed = DataFeed(backend)
+price_provider = EquityPriceProvider(data_feed)
+fx_provider = FxRateProvider(data_feed)  # optional; omit fx_provider= below to skip conversion
+equity_pricer = EquityPricer(price_provider)
+calendar_provider = CalendarProvider(data_feed)
+signal = ...  # BaseSignal subclass instance; see step 5
+asset_class_configs = {("equity", "spot"): AssetClassConfig(pricer=equity_pricer)}
+config = BacktestConfig(signal=signal, start_date="2000-01-01", end_date="2025-12-31", asset_class_configs=asset_class_configs, calendar_provider=calendar_provider, simulation_calendar_codes=["US", "HK", "DE"], data_feed=data_feed)
+result = Backtester(config).run()
+cost_model = CostModel(calculators={("equity", "spot"): EquityCostCalculator(bps=2.0)})
+summary = Summary({"reports": {"equity_curve": True, "metrics": True}, "output": {"format": "excel", "path": "results/backtest.xlsx"}})
+results = summary.generate(list(result.trade_history), cost_model, list(result.trading_days), base_currency="USD", fx_provider=fx_provider, capital=100_000, execution_log=result.execution_log, order_mapping=result.order_mapping)
+```
+
+1. Create the feed with `CsvBackend(base_dir=...)` and `DataFeed(backend)`; see [CsvBackend](#csvbackend) and [DataFeed](#datafeed).
+2. Build the typed providers on the feed: `EquityPriceProvider(data_feed)` for the equity pricer, and `FxRateProvider(data_feed)` only for reporting (`Summary.generate(fx_provider=...)`; no engine or pricer uses it); see [TypedProviders](#typedproviders).
+3. Create the pricer with `EquityPricer(price_provider)`; it is the only built pricer and takes only its typed provider; see [EquityPricer](#equitypricer) and [BasePricer](#basepricer).
+4. Create the calendar provider with `CalendarProvider(data_feed)`; see [CalendarProvider](#calendarprovider).
+5. Instantiate your `BaseSignal` subclass as `signal`. `calendar_provider=` is keyword-only and optional; pass it when the signal should gate on tradability, otherwise it is calendar-blind; see [BaseSignal](#basesignal).
+6. Build `asset_class_configs` keyed by `(asset_class, instrument)`, each value an `AssetClassConfig(pricer=...)`. Its defaults are `risk_measures=[]`, `record_pricing_inputs=False` and `pnl_calculator=None`; a non-`None` `pnl_calculator` makes `Backtester` raise `NotImplementedError`; see [Config](#config).
+7. Construct `BacktestConfig(...)` with the fields shown (optional `execution_backend=None` selects `SimulatedExecution`), then call `result = Backtester(config).run()`. `BacktestResult` carries the tuple fields `trade_history`, `trading_days`, `active_trades`, `execution_log` and `action_group_log`, plus `last_processed_date` and `order_mapping`; reporting receives `list(result.trade_history)` and `list(result.trading_days)`; see [Backtester](#backtester) and [Config](#config).
+8. Reporting setup: build `CostModel(calculators=...)` keyed by `(asset_class, instrument)` (only `EquityCostCalculator(bps)` is built) and `Summary(spec)`. `Summary.__init__` validates the spec as a whole: the allowed top-level keys, `missing_data_mode`, the `reports` tree through `validate_spec` and `output` through `validate_output_spec`; see [Summary](#summary), [Reports](#reports) and [SpecValidation](#specvalidation).
+9. Reporting call: pass the arguments shown to `summary.generate(...)`: `cost_model=None` is allowed and gives an empty cost map, while a non-`None` `cost_model` requires both `execution_log` and `order_mapping` or raises `ValueError`. Omitting `fx_provider` skips conversion, so mixed currencies sum as raw local amounts (see [Summary](#summary) and [BaseCurrency](#basecurrency)); `capital` is optional and in the base currency. `generate` returns a dict of DataFrames and writes files when the spec has an `output` block (see [ReportWriter](#reportwriter)).

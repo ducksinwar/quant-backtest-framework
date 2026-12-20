@@ -11,9 +11,9 @@ def missing_masks(
     """Per-trade mask of the days where any structure has genuine
     missing data.
 
-    Computed once from the local-currency rows, before any mutation, and
-    reused for the converted rows: the mask describes the local data, not
-    the currency it is expressed in.
+    Computed once from the local-currency structure data, before any mutation,
+    and reused for the converted structure data: the mask describes the local
+    data, not the currency it is expressed in.
     """
     td_index = pd.Index(trading_days, dtype=object)
 
