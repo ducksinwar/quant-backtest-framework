@@ -43,6 +43,8 @@ Backtest complete. 230 trade(s) executed.
 Total transaction cost: $7,907.73
 ```
 
+To split a run into two windows and continue from the previous `BacktestResult`, see `examples/continuation_example.py` (`Backtester(config).run(initial_state=first)`; writes `results/backtest_results_continuation.xlsx`).
+
 ## Using your own strategy
 
 `examples/` and `market_data/` are tracked read-only demo and integration fixtures: the tests depend on both directories.
@@ -66,12 +68,11 @@ spec = {
 
 ## Testing
 
-908 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and the integration-marked classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py` read the committed fixtures under `market_data/`.
+937 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and the integration-marked classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py` read the committed fixtures under `market_data/`.
 
 ## Roadmap
 
 **Next**
-- Validation module: purged and embargoed walk-forward cross-validation with nested parameter selection. It starts a run from an arbitrary date with nothing saved, which is what the stateless strategy design is for.
 - Futures, index futures first: contract resolution to the near contract, roll orders as a synthesis rule, and the `ClassTicker`/`Ticker` split used end to end.
 
 **Later**

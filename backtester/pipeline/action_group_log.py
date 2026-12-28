@@ -59,6 +59,37 @@ class ActionGroupLog:
         self._by_action_group_id: dict[str, ActionGroupRecord] = {}
         self._sealed = False
 
+    @classmethod
+    def from_records(cls, records) -> "ActionGroupLog":
+        """Rebuild an unsealed log from restored records, in order.
+
+        Records are stored as given in their already-finalized state: this
+        never calls ``append`` or ``finalize``.  Raises ``TypeError`` for a
+        non-``ActionGroupRecord`` item, ``ValueError`` for a missing or
+        duplicated ``action_group_id``.
+        """
+        log = cls()
+        for record in records:
+            if not isinstance(record, ActionGroupRecord):
+                raise TypeError(
+                    f"ActionGroupLog.from_records expects "
+                    f"ActionGroupRecord items, got "
+                    f"{type(record).__name__}"
+                )
+            action_group_id = record.action_group.action_group_id
+            if action_group_id is None:
+                raise ValueError(
+                    "ActionGroupLog.from_records requires a stamped "
+                    "action_group_id"
+                )
+            if action_group_id in log._by_action_group_id:
+                raise ValueError(
+                    f"duplicate action_group_id {action_group_id!r} in records"
+                )
+            log._records.append(record)
+            log._by_action_group_id[action_group_id] = record
+        return log
+
     # --- writing --------------------------------------------------------
 
     def freeze(self) -> None:

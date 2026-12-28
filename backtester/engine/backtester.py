@@ -1,3 +1,4 @@
+import copy
 import datetime
 from dataclasses import dataclass, replace
 
@@ -110,45 +111,65 @@ class Backtester:
         """The frozen conversion mapping, or ``None`` before the run ends."""
         return self._order_mapping
 
-    def run(self) -> BacktestResult:
-        # Reset run-scoped state unconditionally — a prior run (or a prior
-        # empty run that early-returned) must not leak into this one.
-        self._action_group_log = ActionGroupLog()
-        self._execution_log = ExecutionGroupLog()
-        self._order_mapping_builder = OrderMappingBuilder()
-        self._order_mapping = None
-        self._active_trades = []
-        self._trade_history = []
-
-        self._trading_days = self._config.calendar_provider.trading_days(
-            self._config.simulation_calendar_codes,
-            self._config.start_date,
-            self._config.end_date,
+    def run(
+        self, initial_state: BacktestResult | None = None
+    ) -> BacktestResult:
+        if initial_state is not None and not isinstance(
+            initial_state, BacktestResult
+        ):
+            raise TypeError(
+                f"initial_state must be a BacktestResult or None, got "
+                f"{type(initial_state).__name__}"
+            )
+        continuation = (
+            initial_state is not None
+            and not self._is_wholly_empty(initial_state)
         )
+        if continuation:
+            self._validate_initial_state(initial_state)
+            window = self._calendar_days()
+            self._validate_forward_window(initial_state, window)
+            self._restore_state(initial_state)
+        else:
+            # Reset run-scoped state unconditionally — a prior run (or a prior
+            # empty run that early-returned) must not leak into this one.
+            self._reset_state()
+            window = self._calendar_days()
+            self._trading_days = list(window)
 
-        if not self._trading_days:
-            # Nothing ran, but the logs are still this run's final history:
-            # seal them before the result is built.
+        if not window:
+            # Cold empty start, or a valid empty forward window on a
+            # continuation: seal the logs/mapping before building the result.
             self._action_group_log.freeze()
             self._execution_log.freeze()
             self._order_mapping = self._order_mapping_builder.freeze()
             return BacktestResult(
-                trade_history=(),
-                trading_days=(),
-                active_trades=(),
-                last_processed_date="",
-                execution_log=(),
-                action_group_log=(),
+                trade_history=tuple(self._trade_history),
+                trading_days=tuple(self._trading_days),
+                active_trades=tuple(self._active_trades),
+                last_processed_date=(
+                    initial_state.last_processed_date
+                    if continuation
+                    else ""
+                ),
+                execution_log=tuple(self._execution_log.records),
+                action_group_log=tuple(self._action_group_log.records),
                 order_mapping=self._order_mapping,
             )
 
-        position_book = PositionBook()
+        if continuation:
+            # Day 1 reads the restored book as of the last processed day.
+            position_book = build_position_book(
+                self._active_trades, initial_state.last_processed_date
+            )
+        else:
+            position_book = PositionBook()
         synthesis = Synthesis(self._config.signal.synthesis_rules)
         execution_backend = (
             self._config.execution_backend or SimulatedExecution()
         )
 
-        for T in self._trading_days:
+        for T in window:
             # 1. Mark to market T-1 -> T first: the signal below sees the
             #    T-1 position book, never today's prices.
             compute_daily_pnl(
@@ -204,6 +225,8 @@ class Backtester:
 
             position_book = build_position_book(self._active_trades, T)
 
+        if continuation:
+            self._trading_days.extend(window)
         self._order_mapping = self._order_mapping_builder.freeze()
         self._action_group_log.freeze()
         self._execution_log.freeze()
@@ -216,6 +239,140 @@ class Backtester:
             action_group_log=tuple(self._action_group_log.records),
             order_mapping=self._order_mapping,
         )
+
+    # --- state setup and continuation ------------------------------------
+
+    def _reset_state(self) -> None:
+        self._action_group_log = ActionGroupLog()
+        self._execution_log = ExecutionGroupLog()
+        self._order_mapping_builder = OrderMappingBuilder()
+        self._order_mapping = None
+        self._active_trades = []
+        self._trade_history = []
+        self._trading_days = []
+
+    def _calendar_days(self) -> list[str]:
+        return self._config.calendar_provider.trading_days(
+            self._config.simulation_calendar_codes,
+            self._config.start_date,
+            self._config.end_date,
+        )
+
+    def _restore_state(self, initial: BacktestResult) -> None:
+        # ONE deepcopy over the shared graph: the memo keeps an open Trade the
+        # same copied object in active_trades and trade_history, and keeps a
+        # structure's active entries the same copied objects as its history.
+        (
+            copied_active,
+            copied_history,
+            copied_actions,
+            copied_executions,
+        ) = copy.deepcopy(
+            (
+                list(initial.active_trades),
+                list(initial.trade_history),
+                list(initial.action_group_log),
+                list(initial.execution_log),
+            )
+        )
+        # Build every restored object before touching ``self`` so a rejected
+        # hand-built input cannot leave the engine partially mutated.
+        action_log = ActionGroupLog.from_records(copied_actions)
+        execution_log = ExecutionGroupLog.from_records(copied_executions)
+        mapping_builder = OrderMappingBuilder.from_mapping(
+            initial.order_mapping
+        )
+        trading_days = list(initial.trading_days)
+        self._active_trades = copied_active
+        self._trade_history = copied_history
+        self._action_group_log = action_log
+        self._execution_log = execution_log
+        self._order_mapping_builder = mapping_builder
+        self._order_mapping = None
+        self._trading_days = trading_days
+
+    @staticmethod
+    def _is_wholly_empty(state: BacktestResult) -> bool:
+        return (
+            not state.trading_days
+            and not state.trade_history
+            and not state.active_trades
+            and not state.execution_log
+            and not state.action_group_log
+            and not state.order_mapping.ownership
+            and not state.order_mapping.group_pairs
+            and state.last_processed_date == ""
+        )
+
+    @staticmethod
+    def _validate_initial_state(initial: BacktestResult) -> None:
+        if not initial.trading_days:
+            raise ValueError(
+                "initial_state must have a non-empty trading_days tuple"
+            )
+        if initial.last_processed_date != initial.trading_days[-1]:
+            raise ValueError(
+                f"initial_state.last_processed_date "
+                f"{initial.last_processed_date!r} must equal the last "
+                f"trading day {initial.trading_days[-1]!r}"
+            )
+        history_ids = {id(trade) for trade in initial.trade_history}
+        for trade in initial.active_trades:
+            if id(trade) not in history_ids:
+                raise ValueError(
+                    f"active trade {trade.trade_id!r} is not the same object "
+                    f"as any trade in trade_history"
+                )
+            if not trade.active_structures:
+                raise ValueError(
+                    f"active trade {trade.trade_id!r} has no active structures"
+                )
+            structure_ids = {
+                id(structure) for structure in trade.structure_history
+            }
+            for structure in trade.active_structures:
+                if id(structure) not in structure_ids:
+                    raise ValueError(
+                        f"active structure {structure.structure_id!r} of "
+                        f"trade {trade.trade_id!r} is not the same object as "
+                        f"any structure in its structure_history"
+                    )
+        for record in initial.action_group_log:
+            if record.outcome is None:
+                raise ValueError(
+                    "initial_state action_group_log contains an unfinalized "
+                    "record"
+                )
+
+    def _validate_forward_window(
+        self, initial: BacktestResult, window: list[str]
+    ) -> None:
+        last = initial.last_processed_date
+        start = self._config.start_date
+        end = self._config.end_date
+        if not window:
+            if not (start <= end and start > last):
+                raise ValueError(
+                    f"empty continuation window requires start_date <= "
+                    f"end_date and start_date > last_processed_date "
+                    f"({last!r}); got start_date={start!r}, "
+                    f"end_date={end!r}"
+                )
+            return
+        if not window[0] > last:
+            raise ValueError(
+                f"continuation window overlaps the initial state: first day "
+                f"{window[0]!r} must be after last_processed_date {last!r}"
+            )
+        span = self._config.calendar_provider.trading_days(
+            self._config.simulation_calendar_codes, last, window[0]
+        )
+        if span != [last, window[0]]:
+            raise ValueError(
+                f"continuation window is not contiguous with "
+                f"last_processed_date {last!r}: union calendar span is "
+                f"{span!r}, expected [{last!r}, {window[0]!r}]"
+            )
 
     # --- action-group pipeline -------------------------------------------
 

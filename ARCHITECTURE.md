@@ -78,7 +78,7 @@ The system is a research backtester. A strategy (the signal) emits action groups
 - **Fill** means execute an order. **Block** means execute none of the group's orders. **Commit** is the step that records fills as position changes.
 - A position's **mark** is its last recorded price. **P&L** means profit and loss.
 
-One loop day has four steps, in the order they run: mark the book and write P&L, emit and then execute, measure risk, and move to the next day. Each step consumes only what the step before it has already written. That is what fixes the order. Today's P&L is the move from yesterday's mark, so marking comes first. The signal may see nothing after T-1, so the loop hands it a `DataView` limited to dates on or before T-1 and a `PositionBook` snapshot of its positions as of T-1, built after risk at the end of the previous loop day (an empty book on day 1). Risk at T must include the positions opened today, so risk comes after commit. Step 2 is the whole pipeline — emit, append, synthesise, convert, fill-or-block, commit — and the diagram below expands it.
+One loop day has four steps, in the order they run: mark the book and write P&L, emit and then execute, measure risk, and move to the next day. Each step consumes only what the step before it has already written. That is what fixes the order. Today's P&L is the move from yesterday's mark, so marking comes first. The signal may see nothing after T-1, so the loop hands it a `DataView` limited to dates on or before T-1 and a `PositionBook` snapshot of its positions as of T-1, built after risk at the end of the previous loop day (an empty book on day 1 of a cold start; on a continuation, the first loop day's book is built from the restored book at `last_processed_date`). Risk at T must include the positions opened today, so risk comes after commit. Step 2 is the whole pipeline — emit, append, synthesise, convert, fill-or-block, commit — and the diagram below expands it.
 
 One loop day, in the order the loop runs it. Step 2 is expanded: it is the pipeline, and the vintage line falls inside it.
 
@@ -97,7 +97,8 @@ step 2  emit, then execute (vintage line inside)
           -> ExecutionGroupLog.append + ActionGroupRecord.finalize -> commit
 step 3  risk, forward: risk_measures at T, on the post-commit book
         -> build_position_book(active_trades, T): the snapshot the next day's
-        signal reads (day 1 reads the initial empty PositionBook)
+        signal reads (day 1 reads the empty PositionBook on a cold start, or
+        the restored book at last_processed_date on a continuation)
 step 4  next day
 ```
 
@@ -111,14 +112,14 @@ Governing decisions: [D-009](DECISIONS.md#d-009-a-synthesis-rule-appends-it-neve
 - **Missing price.** A missing price records `NaN` and keeps the previous mark. The next valid day's P&L then carries the whole move.
 - **Return-centric P&L.** A leg stores its daily P&L change and never a cumulative balance. Every total is derived from the series.
 - **No validation stage.** There is no separate outcome or rejection record. A group fills or blocks wholly at the execution boundary, and a missing price becomes a blocked group.
-- **One signal per run.** A run has one signal. Its identity is the signal object itself.
+- **One signal per run.** Each `Backtester.run()` call has one signal. Its identity is the signal object itself; a cumulative `BacktestResult` built by continuation may span several signal instances.
 - **Backtest or live session.** The same loop code runs for a backtest or a live session. Only the execution backend — the adapter that fills or blocks orders — is exchanged.
 
 Governing decisions: [D-002](DECISIONS.md#d-002-pnl-is-return-centric), [D-003](DECISIONS.md#d-003-a-missing-price-appends-nan-and-holds-the-mark), [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer), [D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance), [D-014](DECISIONS.md#d-014-vintage-boundary).
 
 ## Objects and ownership
 
-Objects come in three kinds: run objects (`Backtester`, `BacktestResult`), the book tree, and the records (the two logs and `OrderMapping`). `Backtester` runs the loop and holds the current book, both logs and the mapping. `BacktestResult` is the frozen result container a finished run hands back: its tuples cannot be changed, but the `Trade` objects inside remain mutable. The book is a tree: a `Trade` groups structures, a `StrategyStructure` groups legs modified together as one unit, and a `LegState` holds one `Contract` — the immutable identity that gets priced. What happened is recorded rather than remembered: the two logs keep the events, and `OrderMapping` keeps the ownership links — which action asked for an order and which trade and structure it belongs to.
+Objects come in three kinds: run objects (`Backtester`, `BacktestResult`), the book tree, and the records (the two logs and `OrderMapping`). `Backtester` runs the loop and holds the current book, both logs and the mapping. `BacktestResult` is a read-only snapshot by contract: its tuples cannot be changed, the engine and analysis never mutate a finished result, and nested `Trade`, `StrategyStructure`, `LegState` and `ActionGroupRecord` objects remain mutable working objects because no deep-freeze protocol exists. Continuation deep-copies the state on consume and leaves the input result untouched. The book is a tree: a `Trade` groups structures, a `StrategyStructure` groups legs modified together as one unit, and a `LegState` holds one `Contract` — the immutable identity that gets priced. What happened is recorded rather than remembered: the two logs keep the events, and `OrderMapping` keeps the ownership links — which action asked for an order and which trade and structure it belongs to.
 
 The ownership tree: what each object references. Read each block downward.
 
@@ -173,13 +174,13 @@ Governing decisions: [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decid
 | rank | layer | files | lines | holds | may import |
 |---|---|---|---|---|---|
 | 6 | `analysis` | 20 | 2,298 | report datasets, currency, cost, reports | `engine`, `signals`, `pipeline`, `book`, `market` |
-| 5 | `engine` | 6 | 733 | config, the loop, commit, the result | `signals`, `pipeline`, `book`, `market` |
+| 5 | `engine` | 6 | 890 | config, the loop, commit, the result | `signals`, `pipeline`, `book`, `market` |
 | 4 | `signals` | 2 | 77 | the signal interface | `pipeline`, `book`, `market` |
-| 3 | `pipeline` | 10 | 1,863 | actions, orders, conversion, execution, logs | `book`, `market` |
+| 3 | `pipeline` | 10 | 1,930 | actions, orders, conversion, execution, logs | `book`, `market` |
 | 2 | `book` | 5 | 422 | leg, structure, trade, T-1 read model | `market` |
 | 1 | `market` | 14 | 1,262 | contracts, calendars, data, views, pricers | nothing above it |
 
-57 files (each layer's package `__init__` included) and 6,655 lines, plus the unranked package entry point `backtester/__init__.py` above them all.
+57 files (each layer's package `__init__` included) and 6,879 lines, plus the unranked package entry point `backtester/__init__.py` above them all.
 
 `tests/test_architecture.py` parses the package's static runtime imports and fails on any upward edge it finds. Dynamic imports (`importlib.import_module`, `__import__`, string targets passed to monkeypatch) are outside its reach.
 
@@ -203,7 +204,6 @@ Governing decisions: [D-020](DECISIONS.md#d-020-no-module-imports-upward-at-runt
 - Purged walk-forward validation and the deflated Sharpe ratio (DSR) check are not built.
 - A live broker adapter is not built: the execution boundary `ExecutionBackend` exists, and only `SimulatedExecution` implements it.
 - A SQL backend, half-day sessions and point-in-time data are not built.
-- Resuming a run is not implemented.
 
 Governing decisions: [D-006](DECISIONS.md#d-006-currency-conversion-is-post-processing), [D-013](DECISIONS.md#d-013-cost-derives-from-the-execution-log).
 
@@ -567,7 +567,7 @@ The action is a positive magnitude `q` on the anchor leg. On a modification, the
 
 ### ActionGroupLog
 
-One run carries one signal, so the log keys nothing by strategy ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)). The signal receives the live log object: it can read the run's history and could also call `append` or `append_many` itself, because no read-only wrapper exists. The engine is the intended writer; that is a convention, while append-only (no edit or remove) is enforced by the API.
+Each `Backtester.run()` call carries one signal, so the log keys nothing by strategy ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)). The signal receives the live log object: it can read the run's history and could also call `append` or `append_many` itself, because no read-only wrapper exists. The engine is the intended writer; that is a convention, while append-only (no edit or remove) is enforced by the API.
 
 The log owns the identifiers and the date:
 
@@ -577,6 +577,7 @@ The log owns the identifiers and the date:
 - `record_for(action_group_id)` returns one record or `None`.
 - `by_structure(structure_id)` and `by_trade(trade_id)` scan every record (O(records) per call). A record matches when one of its actions names the id or its finalized `per_action_fill_status` contains it; each matching record appears once, in emission order. A trade-creating group (`NEW` with a `TradeSpec`) names neither id on its actions, so before `finalize` it matches neither lookup; once filled and finalized, the `trade_id` and `structure_id` recorded in its fill map make it findable. A whole-book `UNWIND` likewise names neither id and is found only through its fill map.
 - `freeze()` seals the log so later appends raise `RuntimeError`; sealing is idempotent and legal on an empty log.
+- `from_records(records)` rebuilds an unsealed log from an iterable of finalized `ActionGroupRecord` objects, in input order, storing each record as given without calling `append` or `finalize`; it rebuilds the `action_group_id` index, raises `TypeError` for a non-`ActionGroupRecord` item, raises `ValueError` for a missing (`None`) or duplicated `action_group_id`, and does not alias the caller's container.
 
 `ActionGroupRecord` wraps one emitted `ActionGroup` and carries the group's execution facts, `outcome` and `per_action_fill_status`. The record embeds the group, so the group's id is read as `record.action_group.action_group_id`; the record carries no id of its own. `action_ids` derives the actions' ids in emission order; no parallel list is stored.
 
@@ -628,7 +629,7 @@ A duplicate `order_id` in `OrderMapping.__post_init__` raises `ValueError`, as d
 - `orders_for_action(action_id)`, `orders_for_trade(trade_id)` and `orders_for_structure(structure_id)` are the reverse indexes.
 - `action_group_for_order_group(order_group_id)` and `order_group_for_action_group(action_group_id)` read the group pair.
 
-`OrderMappingBuilder` is the mutable form used during a run: `add_order` and `add_group_pair` refuse a duplicate with `ValueError`, the single-order and group-pair lookups work as on the frozen mapping, and `freeze()` returns the immutable `OrderMapping`. `Backtester` holds a private builder, adds each link and pair once during conversion, and freezes the single `OrderMapping` placed on `BacktestResult` at the end of `run()`.
+`OrderMappingBuilder` is the mutable form used during a run: `add_order` and `add_group_pair` refuse a duplicate with `ValueError`, the single-order and group-pair lookups work as on the frozen mapping, and `freeze()` returns the immutable `OrderMapping`. `OrderMappingBuilder.from_mapping(mapping)` seeds a builder from a frozen `OrderMapping` through `add_order` and `add_group_pair` over `mapping.ownership` and `mapping.group_pairs`, preserving their order; `freeze()` on the seeded builder equals the input mapping. `Backtester` holds a private builder, adds each link and pair once during conversion, and freezes the single `OrderMapping` placed on `BacktestResult` at the end of `run()`.
 
 ### OrderConversion
 
@@ -662,13 +663,15 @@ The record is complete at construction. Its constructor shallow-copies the `prob
 
 `freeze()` seals the log so later appends raise `RuntimeError`; sealing is idempotent and legal on an empty log. `records` returns every record in append order, iteration walks them, `len(log)` counts them, and `record_for_group(order_group_id)` returns the record for that group or `None`.
 
+- `from_records(records)` rebuilds an unsealed log from an iterable of `ExecutionGroupRecord` objects, in input order, storing each record as given without copying or calling `append`; it rebuilds the `order_group_id` index, raises `TypeError` for a non-`ExecutionGroupRecord` item and `ValueError` for a duplicate `order_group_id`, and does not alias the caller's container.
+
 ### InstrumentLookup
 
 `require_asset_class_config` (`backtester/pipeline/instrument_lookup.py`) resolves `(asset_class, instrument)` against `asset_class_configs` and raises `ValueError` naming both halves when the pair has no entry. Four call sites share it: the execution probe, conversion's new-leg resolution, the P&L step and the risk step.
 
 ## Signals
 
-A strategy is a `BaseSignal` subclass: each loop day it reads the T-1 `DataView`, the `ActionGroupLog` and the T-1 `PositionBook`, and returns `ActionGroup`s. A run carries one signal, and the signal object itself is its identity ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)).
+A strategy is a `BaseSignal` subclass: each loop day it reads the T-1 `DataView`, the `ActionGroupLog` and the T-1 `PositionBook`, and returns `ActionGroup`s. Each `Backtester.run()` call carries one signal, and the signal object itself is its identity ([D-012](DECISIONS.md#d-012-one-signal-per-run-identity-is-the-instance)).
 
 <a id="signal-abstract-and-example"></a>
 
@@ -763,19 +766,28 @@ The run's state is exposed through read-only properties that return the live obj
 
 - `active_trades` - the list of currently open `Trade` objects, the only positions marked to market each day; each `Trade` holds its active structures and `LegState` legs.
 - `trade_history` - the list of every trade ever opened; a closed trade remains in its final state here and is removed from `active_trades`.
-- `trading_days` - the calendar the most recent run simulated.
+- `trading_days` - the calendar the most recent run simulated; after a continuation it is the cumulative calendar, prior windows followed by the new window.
 - `action_group_log` - the run's append-only action-group log of every emitted group (see [ActionGroupLog](#actiongrouplog) and [OrderMapping](#ordermapping)).
 - `execution_log` - the run's append-only execution-group log of each group's terminal outcome (see [ExecutionLog](#executionlog)).
 - `order_mapping` - the frozen conversion sidecar, frozen from `_order_mapping_builder` at the end of `run()` and placed on `BacktestResult`; it is `None` before a run ends.
 
-`run()` resets the logs, mapping builder and book state unconditionally. It computes the trading days through `calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)`; an empty calendar returns an empty `BacktestResult` with `last_processed_date=""`, frozen empty logs and an empty `OrderMapping`. Otherwise it builds `Synthesis` once from `signal.synthesis_rules` (see [Synthesis](#synthesis)), selects the execution backend, starts from an empty `PositionBook` and iterates the trading days.
+`run(initial_state: BacktestResult | None = None) -> BacktestResult` starts cold when `initial_state` is `None` and resumes from a prior result otherwise; a wholly empty `BacktestResult` (no `trading_days`, `trade_history`, `active_trades`, `execution_log`, `action_group_log`, `order_mapping.ownership` or `order_mapping.group_pairs`, and `last_processed_date == ""`) behaves as `None`, and any other non-`None` value that is not a `BacktestResult` raises `TypeError`.
+
+- **Cold start.** With no state to resume, `run()` resets the logs, mapping builder and book state unconditionally, computes the window through `calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)`, and returns an empty `BacktestResult` with `last_processed_date=""`, frozen empty logs and an empty `OrderMapping` when the window is empty. Otherwise it builds `Synthesis` once from `signal.synthesis_rules` (see [Synthesis](#synthesis)), selects the execution backend, starts from an empty `PositionBook` and iterates the window.
+- **Validation.** Before any state is touched, a non-empty `initial_state` raises `ValueError` when `trading_days` is empty, `last_processed_date` is not `trading_days[-1]`, an active trade is not the same object as one in `trade_history`, an active trade has no active structure, an active structure is not the same object as one in that trade's `structure_history`, or an `action_group_log` record is unfinalized (`outcome is None`); a half-empty result raises the same way and is never silently discarded.
+- **Contiguity.** The new window is `calendar_provider.trading_days(simulation_calendar_codes, start_date, end_date)` on the union calendar; an empty window requires `start_date <= end_date` and `start_date > last_processed_date`, while a non-empty window requires `window[0] > last_processed_date` (an overlap raises `ValueError`) and `calendar_provider.trading_days(simulation_calendar_codes, last_processed_date, window[0]) == [last_processed_date, window[0]]` (a gap raises `ValueError`, including a last date that is not a trading day on the new union calendar); `next_valid_day` is not used and the union arithmetic stays in the calendar provider.
+- **Restore.** One `copy.deepcopy` over a single tuple holding `active_trades`, `trade_history`, `action_group_log` and `execution_log` copies the shared graph under one memo, so an open `Trade` is the same copied object in `active_trades` and `trade_history` and a structure's active entries are the same copied objects as its history entries; the logs are rebuilt with `from_records` (see [ActionGroupLog](#actiongrouplog) and [ExecutionLog](#executionlog)), the builder with `from_mapping` (see [OrderMapping](#ordermapping)), `trading_days` is copied, and the input result is untouched. The restored logs are unsealed for the run and sealed at its end; existing ids are kept and new ids are minted as UUIDs appended without collision.
+- **Continuation loop.** `run()` loops only the new window's days; the first loop day's `PositionBook` is `build_position_book(copied_active, last_processed_date)` rather than an empty one, and synthesis, execution-backend resolution, the daily loop and log sealing work as on a cold start.
+- **Cumulative result.** The returned `BacktestResult` is cumulative: `trade_history`, `active_trades`, `trading_days`, `execution_log` and `action_group_log` hold prior state followed by the new window's state, `last_processed_date` is the new window's last day, and `order_mapping` is the frozen mapping with all prior and new edges; every `Backtester` property mirrors this cumulative state after `run()`.
+- **Empty forward window.** A valid empty continuation window skips the loop and returns an independent deep-copied prior state with the prior `trading_days`, `last_processed_date`, logs, mapping and restored book, with both logs sealed and every property mirroring that state.
+- **Signal and config contract.** The signal comes from the new config and may differ across `run()` calls for recalibration; the data feed, pricers, calendar provider, `simulation_calendar_codes`, execution backend and per-asset-class config fields (`risk_measures`, `record_pricing_inputs`) must stay identical by caller contract, and the engine does not verify them — changing them between continuation windows is unsupported.
 
 On each trading day T the loop builds the day's `AggregationContext` and T-1 `DataView` for the pipeline step (see [Actions](#actions) and [DataView](#dataview)), then runs the phases in the order given by [One loop day](#one-loop-day).
 
 - After conversion, `_validate_no_duplicate_structure_mods` raises `ValueError` when two orders in the day's groups target the same existing `structure_id`.
 - Each record and its `OrderGroup` are dispatched in order to `_dispatch_order_group`: execute, append the execution record, finalize the action record, and commit only when the outcome is `FILLED`. On a missing price, `SimulatedExecution` builds the blocked record (`blocked_code="DATA_MISSING"`, with per-order `probe_status`) and emits the single warning; the engine appends that record, finalizes the action record with the per-action fill status and does not commit, so a built-but-blocked structure is never added to `trade_history` or `active_trades`. There is no rejection path (see [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decided-only-at-the-execution-seam), [D-011](DECISIONS.md#d-011-no-check-rules-dispositions-or-reject-paths-at-the-strategy-layer), [BaseSignal](#basesignal) and [Pipeline](#pipeline)).
 
-After the loop, `run()` freezes the order mapping builder and both logs and returns a frozen `BacktestResult` with fields `trade_history`, `trading_days`, `active_trades`, `last_processed_date`, `execution_log`, `action_group_log` and `order_mapping`. The tuple fields are frozen, but the `Trade`, `StrategyStructure` and `LegState` objects inside remain mutable because no deep-freeze protocol exists. The caller passes `result.trade_history`, `cost_model`, `result.trading_days`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)` (see [Summary](#summary)); the backtester has no dependency on `Summary` or `CostModel`.
+After the loop, `run()` freezes the order mapping builder and both logs and returns a `BacktestResult` with fields `trade_history`, `trading_days`, `active_trades`, `last_processed_date`, `execution_log`, `action_group_log` and `order_mapping`. The result is a read-only snapshot by contract (see [Objects and ownership](#objects-and-ownership)); the caller passes `result.trade_history`, `cost_model`, `result.trading_days`, `result.execution_log` and `result.order_mapping` to `Summary.generate(...)` (see [Summary](#summary)); the backtester has no dependency on `Summary` or `CostModel`.
 
 ## Analysis
 

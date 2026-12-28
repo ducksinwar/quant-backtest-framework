@@ -104,6 +104,16 @@ class OrderMappingBuilder:
         self._ag_by_og: dict[str, str] = {}
         self._og_by_ag: dict[str, str] = {}
 
+    @classmethod
+    def from_mapping(cls, mapping: OrderMapping) -> "OrderMappingBuilder":
+        """Seed a builder from a frozen mapping, preserving edge/pair order."""
+        builder = cls()
+        for order_id, action_id, trade_id, structure_id in mapping.ownership:
+            builder.add_order(order_id, action_id, trade_id, structure_id)
+        for action_group_id, order_group_id in mapping.group_pairs:
+            builder.add_group_pair(action_group_id, order_group_id)
+        return builder
+
     def add_order(
         self,
         order_id: str,

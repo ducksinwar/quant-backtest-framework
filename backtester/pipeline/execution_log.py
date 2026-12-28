@@ -29,6 +29,32 @@ class ExecutionGroupLog:
         self._by_group: dict[str, ExecutionGroupRecord] = {}
         self._sealed = False
 
+    @classmethod
+    def from_records(cls, records) -> "ExecutionGroupLog":
+        """Rebuild an unsealed log from restored records, in order.
+
+        Records are stored as given without copying, without calling this
+        log's ``append`` and without finalizing anything.  Raises
+        ``TypeError`` for a non-``ExecutionGroupRecord`` item and
+        ``ValueError`` for a duplicate ``order_group_id``.
+        """
+        log = cls()
+        for record in records:
+            if not isinstance(record, ExecutionGroupRecord):
+                raise TypeError(
+                    f"ExecutionGroupLog.from_records expects "
+                    f"ExecutionGroupRecord items, got "
+                    f"{type(record).__name__}"
+                )
+            order_group_id = record.order_group.order_group_id
+            if order_group_id in log._by_group:
+                raise ValueError(
+                    f"duplicate order_group_id {order_group_id!r} in records"
+                )
+            log._records.append(record)
+            log._by_group[order_group_id] = record
+        return log
+
     def freeze(self) -> None:
         """Seal the log: a finished run's history is read-only."""
         self._sealed = True

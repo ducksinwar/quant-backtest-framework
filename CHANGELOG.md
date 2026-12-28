@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Backtest continuation: `Backtester.run(initial_state=...)` resumes a run from a previous `BacktestResult` over a contiguous later window and returns one cumulative result; restore constructors `ActionGroupLog.from_records`, `ExecutionGroupLog.from_records`, and `OrderMappingBuilder.from_mapping` rebuild log and mapping state.
+- A runnable continuation example (`examples/continuation_example.py`) that splits the SMA crossover run into two windows and continues from the previous result.
+
 ## [1.0.0] - 2026-12-21
 
 First public release.
