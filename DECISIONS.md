@@ -46,6 +46,8 @@ An entry may cite a second check as support.
 | D-023 | ACTIVE | [Holiday dates are read by their own method, not as a dataset](#d-023-holiday-dates-are-read-by-their-own-method-not-as-a-dataset) |
 | D-024 | ACTIVE | [The latest observation is read from the raw rows; it does not build the dense series](#d-024-the-latest-observation-is-read-from-the-raw-rows-it-does-not-build-the-dense-series) |
 | D-025 | ACTIVE | [Missing reference data raises; missing market data degrades](#d-025-missing-reference-data-raises-missing-market-data-degrades) |
+| D-026 | ACTIVE | [A cost calculator takes whatever it needs; the framework hands it nothing](#d-026-a-cost-calculator-takes-whatever-it-needs-the-framework-hands-it-nothing) |
+| D-027 | ACTIVE | [Strategy validation is a separate top-level package behind the facade](#d-027-strategy-validation-is-a-separate-top-level-package-behind-the-facade) |
 
 Ids are stable and are never reused.
 
@@ -429,17 +431,32 @@ pins the keying.
 
 **Source:** ARCHITECTURE.md#the-datafeed-abstraction
 
+<a id="d-026-a-cost-calculator-takes-whatever-it-needs-the-framework-hands-it-nothing"></a>
 ## D-026 A cost calculator takes whatever it needs; the framework hands it nothing
 
-**Status:**; ACTIVE — **Since:**; 2026-12-13.
+**Status:** ACTIVE — **Since:** 2026-12-13.
 
-**Decision:**; A cost calculator turns one order's fills into a fee. The framework fixes one method, `compute_cost`, and says nothing about how the calculator is built. Each calculator is constructed by whoever assembles the run, with whatever it needs to work out its fee: a basis-point rate for a fee on traded notional, a pricer for a fee on vega or dv01, a volume source for a fee that depends on volume. The framework never builds a calculator, and never passes it a shared bundle of dependencies.
+**Decision:** A cost calculator turns one order's fills into a fee. The framework fixes one method, `compute_cost`, and says nothing about how the calculator is built. Each calculator is constructed by whoever assembles the run, with whatever it needs to work out its fee: a basis-point rate for a fee on traded notional, a pricer for a fee on vega or dv01, a volume source for a fee that depends on volume. The framework never builds a calculator, and never passes it a shared bundle of dependencies.
 
-**Rejected:**; Giving every calculator the same context object — the pricer, the feed, and so on. That only means something if the framework builds the calculators, which would need a registry and a factory the way reports have one; and it would decide on every calculator's behalf what it is allowed to see. Building that before a calculator needs it is speculative.
+**Rejected:** Giving every calculator the same context object — the pricer, the feed, and so on. That only means something if the framework builds the calculators, which would need a registry and a factory the way reports have one; and it would decide on every calculator's behalf what it is allowed to see. Building that before a calculator needs it is speculative.
 
-**Consequences:**; Nothing checks that the pricer a calculator holds is the one configured for its asset class and instrument. A wrong one changes fees quietly rather than P&L, and the caller wires both in the same place, so the risk is accepted rather than removed.
+**Consequences:** Nothing checks that the pricer a calculator holds is the one configured for its asset class and instrument. A wrong one changes fees quietly rather than P&L, and the caller wires both in the same place, so the risk is accepted rather than removed.
 
-**Enforced by:**; nothing checks this. `BaseCostCalculator` declares no `__init__`, which is what leaves the choice open.
+**Enforced by:** nothing checks this. `BaseCostCalculator` declares no `__init__`, which is what leaves the choice open.
 
-**Source:**; ARCHITECTURE.md#costmodel
+**Source:** ARCHITECTURE.md#costmodel
 
+<a id="d-027-strategy-validation-is-a-separate-top-level-package-behind-the-facade"></a>
+## D-027 Strategy validation is a separate top-level package behind the facade
+
+**Status:** ACTIVE — **Since:** 2026-12-29.
+
+**Decision:** Strategy validation lives in its own top-level package, `strategy_validation/`, beside `backtester/` in the same distribution and with no layer rank. Its only import from `backtester` is the facade, taken by name: `from backtester import name`, where `name` is listed in `backtester.__all__`. A plain `import backtester` is not allowed, because an attribute path from it could reach a module the facade does not export. It imports no module under `backtester/`, and no `backtester` module imports it at runtime. A name validation needs that the facade does not export is added to `__all__`, never imported deep.
+
+**Rejected:** A layer inside `backtester/`, which would put research-workflow code under the six-layer permission order for no gain. A separate distribution, which splits one release history and one decision ledger across two distributions. Letting the new package import internal modules, which would make every internal module a promise.
+
+**Consequences:** The package ships in the same wheel and shares the same dependency list. Its tests mirror the package tree under `tests/strategy_validation/`, and pytest runs with `--import-mode=importlib` and `pythonpath = ["tests"]` so a test basename may repeat across the two package trees. Entries written before this one cite files as `tests/test_*.py`; those files now live under `tests/backtester/`.
+
+**Enforced by:** a test fails if this breaks: `tests/strategy_validation/test_architecture.py` scans the runtime imports of `strategy_validation/` and fails on any import other than the standard library, `numpy`, `pandas`, `openpyxl`, the package itself, and `from backtester import name` with `name` in `backtester.__all__`; a plain `import backtester` and an import of any module under `backtester/` both fail, and so does any `backtester/` module importing `strategy_validation`. Dynamic imports are outside the static scan, as for D-020.
+
+**Source:** ARCHITECTURE.md#layers

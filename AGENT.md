@@ -7,7 +7,8 @@
 Repository map:
 
 - `backtester/` — package source. The six layers are directories under it; `backtester/__init__.py` is the package facade.
-- `tests/` — test suite, with shared builders in `tests/support.py`, fixtures in `tests/conftest.py`, and tracked test data under `tests/test_data/`.
+- `strategy_validation/` — the validation package. It sits outside the six layers, imports only the `backtester` facade, and is imported by no `backtester` module; see [D-027](DECISIONS.md#d-027-strategy-validation-is-a-separate-top-level-package-behind-the-facade).
+- `tests/` — test suite, one directory per package (`tests/backtester/`, `tests/strategy_validation/`) mirroring the source tree; shared builders in `tests/support.py`, fixtures in `tests/conftest.py`, tracked test data under `tests/test_data/`.
 - `examples/sma_crossover_signal.py` — the example strategy; `examples/sma_crossover_example.py` is its runnable runner.
 - `market_data/` — tracked market-data fixtures: price CSVs, `instruments.csv`, `series_meta.csv` and `holidays/`.
 - `results/` — generated output. Gitignored and untracked.
@@ -44,7 +45,7 @@ conda run -n backtest pip install <package>
 
 ## Testing
 
-Tests live in `tests/`. Shared constants, builders and stubs live in `tests/support.py` and are imported explicitly by each test module. `tests/conftest.py` is a tracked fixture module: it holds the autouse registry restoration fixture and `simple_csv`. Do not delete or weaken those fixtures.
+Tests live under `tests/` in one directory per package, and a test module mirrors the module under test. `pyproject.toml` sets `addopts = ["--import-mode=importlib"]` and `pythonpath = ["tests"]`, so test basenames may repeat across the two trees and `support` resolves without an `__init__.py` anywhere under `tests/`. Shared constants, builders and stubs live in `tests/support.py` and are imported explicitly by each test module. `tests/conftest.py` is a tracked fixture module: it holds the autouse registry restoration fixture and `simple_csv`. Do not delete or weaken those fixtures.
 
 `pyproject.toml` declares the `unit` and `integration` markers. Unmarked tests are unit tests; no test carries `@pytest.mark.unit`. The integration marker is on the relevant classes in `tests/backtester/test_backtester.py`, `tests/backtester/test_data_view.py`, and `tests/backtester/test_data_feed.py`; integration tests read tracked files under `market_data/`.
 
@@ -55,6 +56,8 @@ The suite must pass before and after any change. No linter, formatter or type ch
 ## Architecture rules
 
 The six layers are ordered, bottom to top: `market`, `book`, `pipeline`, `signals`, `engine`, `analysis`. A module may import at runtime only from its own layer or a lower layer. The package facade `backtester/__init__.py` sits outside the ranking, and internal modules may not import it. `tests/backtester/test_architecture.py::test_layers_are_a_permission_order` enforces this order and the ban on importing the facade. See [Layers](ARCHITECTURE.md#layers) for the layer table.
+
+`strategy_validation` sits outside this order. Its only import from `backtester` is the facade (`from backtester import name` with `name` in `__all__`); a plain `import backtester` is not allowed. No `backtester` module imports it at runtime; `tests/strategy_validation/test_architecture.py` enforces both directions. A facade name that validation needs is added to `__all__`, never imported deep. See [D-027](DECISIONS.md#d-027-strategy-validation-is-a-separate-top-level-package-behind-the-facade).
 
 The vintage boundary is T-1: the decision side reads only data at or before T-1, plus facts known in advance; execution owns T. In the data view, `DataView.get_price` raises `DataViewCutoffError` when asked for an `as_of` after the cutoff, while `DataView.get_series` clamps its `end` to the cutoff instead of raising. These two behaviors are pinned by `tests/backtester/test_data_view.py::TestCutoffEnforcement::test_get_price_raises_beyond_the_cutoff` and `tests/backtester/test_data_view.py::TestCutoffEnforcement::test_get_series_clamps_end_to_the_cutoff`. See [D-014](DECISIONS.md#d-014-vintage-boundary) for the full boundary rule.
 

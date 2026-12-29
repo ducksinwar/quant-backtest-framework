@@ -22,7 +22,7 @@ test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backtester*"]
+include = ["backtester*", "strategy_validation*"]
 namespaces = false
 
 [tool.pytest.ini_options]

@@ -1,6 +1,6 @@
 # Architecture
 
-The specification of the `backtester` package: how the six layers are shaped (Part I), then one section per module and one on construction (Part II).
+The specification of the repository: the `backtester` package — how the six layers are shaped (Part I), then one section per module and one on construction (Part II) — and the boundary with the `strategy_validation` package.
 
 **Contents**
 
@@ -182,11 +182,13 @@ Governing decisions: [D-010](DECISIONS.md#d-010-an-order-groups-outcome-is-decid
 
 57 files (each layer's package `__init__` included) and 6,879 lines, plus the unranked package entry point `backtester/__init__.py` above them all.
 
-`tests/test_architecture.py` parses the package's static runtime imports and fails on any upward edge it finds. Dynamic imports (`importlib.import_module`, `__import__`, string targets passed to monkeypatch) are outside its reach.
+`tests/backtester/test_architecture.py` parses the package's static runtime imports and fails on any upward edge it finds. Dynamic imports (`importlib.import_module`, `__import__`, string targets passed to monkeypatch) are outside its reach.
 
 The import direction is a permission order: `market` -> `book` -> `pipeline` -> `signals` -> `engine` -> `analysis`. A module may import from its own layer or any lower layer, never from one above. The package entry point `backtester/__init__.py` sits above all six layers. It carries no rank and is imported by no internal module.
 
-Governing decisions: [D-020](DECISIONS.md#d-020-no-module-imports-upward-at-runtime).
+A second top-level package, `strategy_validation`, sits outside the layer order and has no rank. Its only import from `backtester` is the facade: `from backtester import name`, where `name` is listed in `backtester.__all__`. A plain `import backtester` is not allowed, because an attribute path from it could reach a module the facade does not export. It imports no module under `backtester/`, and no `backtester` module imports it at runtime; a name validation needs that the facade does not export is added to `__all__`, not imported deep. `tests/strategy_validation/test_architecture.py` parses the runtime imports of both packages and fails on a violation in either direction.
+
+Governing decisions: [D-020](DECISIONS.md#d-020-no-module-imports-upward-at-runtime), [D-027](DECISIONS.md#d-027-strategy-validation-is-a-separate-top-level-package-behind-the-facade).
 
 ## Scope
 
