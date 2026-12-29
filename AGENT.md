@@ -46,7 +46,7 @@ conda run -n backtest pip install <package>
 
 Tests live in `tests/`. Shared constants, builders and stubs live in `tests/support.py` and are imported explicitly by each test module. `tests/conftest.py` is a tracked fixture module: it holds the autouse registry restoration fixture and `simple_csv`. Do not delete or weaken those fixtures.
 
-`pyproject.toml` declares the `unit` and `integration` markers. Unmarked tests are unit tests; no test carries `@pytest.mark.unit`. The integration marker is on the relevant classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py`; integration tests read tracked files under `market_data/`.
+`pyproject.toml` declares the `unit` and `integration` markers. Unmarked tests are unit tests; no test carries `@pytest.mark.unit`. The integration marker is on the relevant classes in `tests/backtester/test_backtester.py`, `tests/backtester/test_data_view.py`, and `tests/backtester/test_data_feed.py`; integration tests read tracked files under `market_data/`.
 
 pytest's built-in `tmp_path` works as-is; do not override it. If a temporary-directory or permission error appears, stop and report it rather than overriding `tmp_path`, passing `--basetemp`, or adding ad hoc test infrastructure.
 
@@ -54,9 +54,9 @@ The suite must pass before and after any change. No linter, formatter or type ch
 
 ## Architecture rules
 
-The six layers are ordered, bottom to top: `market`, `book`, `pipeline`, `signals`, `engine`, `analysis`. A module may import at runtime only from its own layer or a lower layer. The package facade `backtester/__init__.py` sits outside the ranking, and internal modules may not import it. `tests/test_architecture.py::test_layers_are_a_permission_order` enforces this order and the ban on importing the facade. See [Layers](ARCHITECTURE.md#layers) for the layer table.
+The six layers are ordered, bottom to top: `market`, `book`, `pipeline`, `signals`, `engine`, `analysis`. A module may import at runtime only from its own layer or a lower layer. The package facade `backtester/__init__.py` sits outside the ranking, and internal modules may not import it. `tests/backtester/test_architecture.py::test_layers_are_a_permission_order` enforces this order and the ban on importing the facade. See [Layers](ARCHITECTURE.md#layers) for the layer table.
 
-The vintage boundary is T-1: the decision side reads only data at or before T-1, plus facts known in advance; execution owns T. In the data view, `DataView.get_price` raises `DataViewCutoffError` when asked for an `as_of` after the cutoff, while `DataView.get_series` clamps its `end` to the cutoff instead of raising. These two behaviors are pinned by `tests/test_data_view.py::TestCutoffEnforcement::test_get_price_raises_beyond_the_cutoff` and `tests/test_data_view.py::TestCutoffEnforcement::test_get_series_clamps_end_to_the_cutoff`. See [D-014](DECISIONS.md#d-014-vintage-boundary) for the full boundary rule.
+The vintage boundary is T-1: the decision side reads only data at or before T-1, plus facts known in advance; execution owns T. In the data view, `DataView.get_price` raises `DataViewCutoffError` when asked for an `as_of` after the cutoff, while `DataView.get_series` clamps its `end` to the cutoff instead of raising. These two behaviors are pinned by `tests/backtester/test_data_view.py::TestCutoffEnforcement::test_get_price_raises_beyond_the_cutoff` and `tests/backtester/test_data_view.py::TestCutoffEnforcement::test_get_series_clamps_end_to_the_cutoff`. See [D-014](DECISIONS.md#d-014-vintage-boundary) for the full boundary rule.
 
 [DECISIONS.md](DECISIONS.md) is append-only: existing entries are never edited. A new decision takes the next id at the end of the file, and any entry it supersedes is marked superseded. Do not restate the architecture in this file; link to [ARCHITECTURE.md](ARCHITECTURE.md) and the relevant decision entries instead.
 

@@ -1,9 +1,9 @@
 """Constants, builders and stubs imported explicitly by the tests.
 
 This is a module, not a plugin: pytest never looks at this file.  A test says
-``from support import _new_trade`` and it resolves because pytest puts
-``tests/`` on ``sys.path`` when it collects a test module from that directory
--- the same mechanism that made the old ``conftest`` imports resolve.
+``from support import _new_trade`` and it resolves because ``pythonpath =
+["tests"]`` in ``pyproject.toml`` puts ``tests/`` on ``sys.path`` for the
+whole test run.
 The explicitness is the point: a fixture is a value pytest hands you by name,
 a builder is a function you call, so the call site is visible at the top of
 the file that makes it.

@@ -1,14 +1,13 @@
-from pathlib import Path
-
 import pandas as pd
 import pytest
 from backtester import ALL_CODE, CsvBackend, DataFeed, ClassTicker
+from support import MARKET_DATA_DIR
 
 
 @pytest.fixture
 def data_feed():
-    # Anchored on this file: the base directory never comes from the CWD.
-    backend = CsvBackend(base_dir=str(Path(__file__).parents[1] / "market_data"))
+    # Anchored at the repo root via support: the base directory never comes from the CWD.
+    backend = CsvBackend(base_dir=str(MARKET_DATA_DIR))
     return DataFeed(backend)
 
 

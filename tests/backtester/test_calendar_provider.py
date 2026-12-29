@@ -30,8 +30,7 @@ from backtester.market.calendar_provider import (
     _MAX_LOOKAHEAD_DAYS,
     is_valid_calendar_day,
 )
-
-TEST_DATA_DIR = Path(__file__).parent / "test_data"
+from support import TEST_DATA_DIR
 
 # Mirrors the committed fixtures:
 #   US.csv         -> 2024-01-04, 2024-02-02

@@ -1,13 +1,12 @@
-from pathlib import Path
-
 import pytest
 from backtester import CsvBackend, DataFeed, EquityPriceProvider
+from support import TEST_DATA_DIR
 
 
 @pytest.fixture
 def provider():
     backend = CsvBackend(
-        base_dir=str(Path(__file__).parent / "test_data")
+        base_dir=str(TEST_DATA_DIR)
     )
     feed = DataFeed(backend)
     return EquityPriceProvider(feed)
@@ -15,7 +14,7 @@ def provider():
 
 @pytest.fixture
 def test_provider():
-    backend = CsvBackend(base_dir=str(Path(__file__).parent / "test_data"))
+    backend = CsvBackend(base_dir=str(TEST_DATA_DIR))
     feed = DataFeed(backend)
     return EquityPriceProvider(feed)
 

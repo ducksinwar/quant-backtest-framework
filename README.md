@@ -68,7 +68,7 @@ spec = {
 
 ## Testing
 
-937 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and the integration-marked classes in `tests/test_backtester.py`, `tests/test_data_view.py`, and `tests/test_data_feed.py` read the committed fixtures under `market_data/`.
+937 tests pass (`pytest -q`, about 20 seconds). The suite holds the rules the design states: one test parses every import in the package and fails on an upward edge; the data view tests assert that a read past the cutoff raises; `TestLegInputShape` pins `LegInput` and `Contract` to the same set of fields; and the integration-marked classes in `tests/backtester/test_backtester.py`, `tests/backtester/test_data_view.py`, and `tests/backtester/test_data_feed.py` read the committed fixtures under `market_data/`.
 
 ## Roadmap
 

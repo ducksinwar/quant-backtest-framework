@@ -26,6 +26,8 @@ include = ["backtester*"]
 namespaces = false
 
 [tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+pythonpath = ["tests"]
 testpaths = ["tests"]
 markers = [
     "unit: isolated, reads only data it constructs",
